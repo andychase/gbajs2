@@ -5456,6 +5456,41 @@ test("legacy audio save states initialize missing FIFO state safely", () => {
 	assert.equal(audio.fifoBWriteIndex, 0);
 });
 
+test("CPU polls timers only when the next event has arrived", () => {
+	const cpu = new CPU();
+	let timerPolls = 0;
+	cpu.mmu = {
+		wait32() {},
+		waitPrefetch32() {},
+		wait() {},
+		waitPrefetch() {}
+	};
+	cpu.irq = {
+		clear() {},
+		nextEvent: 10,
+		updateTimers() {
+			timerPolls++;
+		}
+	};
+	cpu.resetCPU(0);
+	cpu.cycles = 8;
+	cpu.loadInstruction = () => {
+		const instruction = () => {
+			cpu.cycles++;
+		};
+		instruction.writesPC = false;
+		instruction.next = null;
+		return instruction;
+	};
+
+	cpu.step();
+	assert.equal(cpu.cycles, 9);
+	assert.equal(timerPolls, 0);
+	cpu.step();
+	assert.equal(cpu.cycles, 10);
+	assert.equal(timerPolls, 1);
+});
+
 test("unsupported ARM and Thumb opcodes enter the undefined-instruction vector", () => {
 	function makeCpu(armOpcode) {
 		const prefetches = [];
@@ -5884,10 +5919,291 @@ test("Gamepad input supports browser button objects and disconnect cleanup", () 
 	assert.notEqual(keypad.currentDown & (1 << keypad.B), 0);
 	const connected = { id: "connected", index: 0 };
 	const removed = { id: "removed", index: 1 };
-	keypad.gamepads = [connected, removed];
+	keypad.gamepads = [connected, null, removed];
 	keypad.gamepadDisconnectHandler({ gamepad: { id: "removed", index: 1 } });
 	assert.equal(keypad.gamepads.length, 1);
 	assert.equal(keypad.gamepads[0], connected);
+});
+
+test("standard gamepad left stick controls directions with a dead zone", () => {
+	const keypad = new Keypad();
+	const gamepad = {
+		mapping: "standard",
+		buttons: Array.from({ length: 17 }, () => ({
+			pressed: false,
+			value: 0
+		})),
+		axes: [-0.8, 0.75]
+	};
+
+	keypad.gamepadHandler(gamepad);
+	assert.equal(keypad.currentDown & (1 << keypad.LEFT), 0);
+	assert.equal(keypad.currentDown & (1 << keypad.DOWN), 0);
+	assert.notEqual(keypad.currentDown & (1 << keypad.RIGHT), 0);
+	assert.notEqual(keypad.currentDown & (1 << keypad.UP), 0);
+
+	gamepad.axes = [0.8, -0.8];
+	keypad.gamepadHandler(gamepad);
+	assert.notEqual(keypad.currentDown & (1 << keypad.LEFT), 0);
+	assert.notEqual(keypad.currentDown & (1 << keypad.DOWN), 0);
+	assert.equal(keypad.currentDown & (1 << keypad.RIGHT), 0);
+	assert.equal(keypad.currentDown & (1 << keypad.UP), 0);
+
+	gamepad.axes = [-0.3, 0.49];
+	keypad.gamepadHandler(gamepad);
+	assert.equal(keypad.currentDown, 0x03ff);
+});
+
+test("standard gamepad button positions map to all ten GBA controls", () => {
+	const keypad = new Keypad();
+	const buttons = Array.from({ length: 17 }, () => ({
+		pressed: false,
+		value: 0
+	}));
+	[
+		keypad.GAMEPAD_A,
+		keypad.GAMEPAD_B,
+		keypad.GAMEPAD_SELECT,
+		keypad.GAMEPAD_START,
+		keypad.GAMEPAD_LEFT,
+		keypad.GAMEPAD_UP,
+		keypad.GAMEPAD_RIGHT,
+		keypad.GAMEPAD_DOWN,
+		keypad.GAMEPAD_L,
+		keypad.GAMEPAD_R
+	].forEach((index) => {
+		buttons[index] = { pressed: true, value: 1 };
+	});
+
+	keypad.gamepadHandler({ mapping: "standard", buttons });
+	assert.equal(keypad.currentDown, 0);
+});
+
+test("gamepad polling merges controllers, ignores missing pads, and releases after polling errors", () => {
+	const keypad = new Keypad();
+	const previousNavigator = context.navigator;
+	const firstButtons = Array.from({ length: 17 }, () => ({
+		pressed: false,
+		value: 0
+	}));
+	const secondButtons = Array.from({ length: 17 }, () => ({
+		pressed: false,
+		value: 0
+	}));
+	firstButtons[keypad.GAMEPAD_B] = { pressed: true, value: 1 };
+	secondButtons[keypad.GAMEPAD_A] = { pressed: true, value: 1 };
+	const first = {
+		index: 0,
+		connected: true,
+		mapping: "standard",
+		buttons: firstButtons
+	};
+	const second = {
+		index: 1,
+		connected: true,
+		mapping: "standard",
+		buttons: secondButtons
+	};
+	let pads = [null, first, second];
+	context.navigator = { getGamepads() { return pads; } };
+
+	try {
+		keypad.pollGamepads();
+		assert.equal(keypad.currentDown & (1 << keypad.A), 0);
+		assert.equal(keypad.currentDown & (1 << keypad.B), 0);
+
+		first.connected = false;
+		pads = [null, second];
+		keypad.pollGamepads();
+		assert.notEqual(keypad.currentDown & (1 << keypad.B), 0);
+		assert.equal(keypad.currentDown & (1 << keypad.A), 0);
+
+		context.navigator.getGamepads = function () {
+			throw new Error("Gamepad access denied");
+		};
+		keypad.pollGamepads();
+		assert.equal(keypad.currentDown, 0x03ff);
+	} finally {
+		if (previousNavigator === undefined) {
+			delete context.navigator;
+		} else {
+			context.navigator = previousNavigator;
+		}
+	}
+});
+
+test("incomplete and explicitly unmapped gamepads do not crash or press controls", () => {
+	const keypad = new Keypad();
+	keypad.gamepadHandler({ connected: true });
+	assert.equal(keypad.currentDown, 0x03ff);
+	keypad.gamepadHandler({ mapping: "custom", buttons: [{ pressed: true }] });
+	assert.equal(keypad.currentDown, 0x03ff);
+});
+
+test("keyboard mapping captures keydown only, updates input, and persists", () => {
+	const previousWindow = context.window;
+	const values = {};
+	context.window = {
+		localStorage: {
+			getItem(key) { return values[key] || null; },
+			setItem(key, value) { values[key] = value; }
+		}
+	};
+
+	try {
+		const keypad = new Keypad();
+		keypad.initKeycodeRemap("A");
+		keypad.keyboardHandler({ type: "keyup", keyCode: 67, preventDefault() {} });
+		assert.equal(keypad.remappingKeyId, "A");
+		assert.equal(keypad.KEYCODE_A, 90);
+
+		let prevented = false;
+		keypad.keyboardHandler({
+			type: "keydown",
+			keyCode: 67,
+			repeat: false,
+			preventDefault() { prevented = true; }
+		});
+		assert.equal(prevented, true);
+		assert.equal(keypad.KEYCODE_A, 67);
+		assert.equal(keypad.remappingKeyId, "");
+		keypad.keyboardHandler({ type: "keydown", keyCode: 67, preventDefault() {} });
+		assert.equal(keypad.currentDown & (1 << keypad.A), 0);
+		keypad.keyboardHandler({ type: "keyup", keyCode: 67, preventDefault() {} });
+		assert.equal(keypad.currentDown, 0x03ff);
+
+		keypad.eatInput = true;
+		let buttonDefaultPrevented = false;
+		keypad.keyboardHandler({
+			type: "keydown",
+			keyCode: keypad.KEYCODE_START,
+			target: { tagName: "BUTTON" },
+			preventDefault() { buttonDefaultPrevented = true; }
+		});
+		assert.equal(buttonDefaultPrevented, false);
+		keypad.keyboardHandler({
+			type: "keyup",
+			keyCode: keypad.KEYCODE_START,
+			target: { tagName: "BUTTON" },
+			preventDefault() {}
+		});
+		keypad.remapGamepadBinding("B", {
+			type: "axis",
+			index: 1,
+			direction: -1
+		});
+
+		const restored = new Keypad();
+		assert.equal(restored.KEYCODE_A, 67);
+		assert.equal(restored.gamepadMappings.B.type, "axis");
+		assert.equal(restored.gamepadMappings.B.index, 1);
+		assert.equal(restored.gamepadMappings.B.direction, -1);
+		assert.equal(restored.gamepadMappings.LEFT.alternate.type, "axis");
+
+		restored.resetInputMappings();
+		assert.equal(restored.KEYCODE_A, 90);
+		assert.equal(restored.gamepadMappings.B.type, "button");
+		assert.equal(restored.gamepadMappings.B.index, 0);
+	} finally {
+		if (previousWindow === undefined) {
+			delete context.window;
+		} else {
+			context.window = previousWindow;
+		}
+	}
+});
+
+test("gamepad remapping captures a pressed button and a left-stick direction", () => {
+	const previousNavigator = context.navigator;
+	const buttons = Array.from({ length: 17 }, () => ({ pressed: false, value: 0 }));
+	const pad = { index: 0, connected: true, mapping: "standard", buttons, axes: [0, 0] };
+	const otherButtons = Array.from({ length: 17 }, () => ({ pressed: false, value: 0 }));
+	otherButtons[0] = { pressed: true, value: 1 };
+	const otherPad = { index: 1, connected: true, mapping: "standard", buttons: otherButtons, axes: [0, 0] };
+	context.navigator = { getGamepads() { return [pad, otherPad]; } };
+
+	try {
+		const keypad = new Keypad();
+		assert.equal(keypad.initGamepadRemap("A"), true);
+		keypad.pollGamepads();
+		buttons[3] = { pressed: true, value: 1 };
+		keypad.pollGamepads();
+		assert.equal(keypad.gamepadMappings.A.type, "button");
+		assert.equal(keypad.gamepadMappings.A.index, 3);
+		assert.equal(keypad.remappingGamepadId, "");
+		assert.notEqual(keypad.currentDown & (1 << keypad.A), 0);
+		assert.equal(keypad.currentDown & (1 << keypad.B), 0);
+		keypad.pollGamepads();
+		assert.notEqual(keypad.currentDown & (1 << keypad.A), 0);
+		assert.equal(keypad.currentDown & (1 << keypad.B), 0);
+
+		buttons[3] = { pressed: false, value: 0 };
+		keypad.pollGamepads();
+		assert.notEqual(keypad.currentDown & (1 << keypad.A), 0);
+		assert.equal(keypad.initGamepadRemap("LEFT"), true);
+		keypad.pollGamepads();
+		pad.axes[0] = 0.9;
+		keypad.pollGamepads();
+		assert.equal(keypad.gamepadMappings.LEFT.type, "axis");
+		assert.equal(keypad.gamepadMappings.LEFT.index, 0);
+		assert.equal(keypad.gamepadMappings.LEFT.direction, 1);
+		assert.notEqual(keypad.currentDown & (1 << keypad.LEFT), 0);
+		assert.equal(keypad.currentDown & (1 << keypad.B), 0);
+		keypad.pollGamepads();
+		assert.notEqual(keypad.currentDown & (1 << keypad.LEFT), 0);
+		assert.equal(keypad.currentDown & (1 << keypad.B), 0);
+		pad.axes[0] = 0;
+		keypad.pollGamepads();
+		assert.notEqual(keypad.currentDown & (1 << keypad.LEFT), 0);
+		assert.equal(keypad.currentDown & (1 << keypad.B), 0);
+	} finally {
+		if (previousNavigator === undefined) {
+			delete context.navigator;
+		} else {
+			context.navigator = previousNavigator;
+		}
+	}
+});
+
+test("gamepad remapping re-primes after polling errors without capturing held input", () => {
+	const previousNavigator = context.navigator;
+	const buttons = Array.from({ length: 17 }, () => ({ pressed: false, value: 0 }));
+	const pad = { index: 0, connected: true, mapping: "standard", buttons, axes: [0, 0] };
+	let shouldThrow = false;
+	context.navigator = {
+		getGamepads() {
+			if (shouldThrow) {
+				throw new Error("temporary gamepad polling failure");
+			}
+			return [pad];
+		}
+	};
+
+	try {
+		const keypad = new Keypad();
+		keypad.initGamepadRemap("A");
+		keypad.pollGamepads();
+		buttons[2] = { pressed: true, value: 1 };
+		shouldThrow = true;
+		keypad.pollGamepads();
+		assert.equal(keypad.remappingGamepadId, "A");
+
+		shouldThrow = false;
+		keypad.pollGamepads();
+		assert.equal(keypad.remappingGamepadId, "A");
+		buttons[2] = { pressed: false, value: 0 };
+		keypad.pollGamepads();
+		buttons[2] = { pressed: true, value: 1 };
+		keypad.pollGamepads();
+		assert.equal(keypad.gamepadMappings.A.index, 2);
+		assert.equal(keypad.remappingGamepadId, "");
+	} finally {
+		if (previousNavigator === undefined) {
+			delete context.navigator;
+		} else {
+			context.navigator = previousNavigator;
+		}
+	}
 });
 
 test("keyboard and gamepad states combine and release when a pad disconnects", () => {

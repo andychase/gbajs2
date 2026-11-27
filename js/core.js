@@ -91,39 +91,48 @@ class ARMCore {
 
 		var gprs = this.gprs;
 		var mmu = this.mmu;
+		var pcIndex = this.PC;
 		this.step = function () {
-			if (typeof this.irq.resumeHLEBIOSCallIfReady == "function") {
-				if (this.irq.resumeHLEBIOSCallIfReady()) {
+			var irq = this.irq;
+			if (
+				irq.pendingHLEBIOSCalls &&
+				irq.pendingHLEBIOSCalls.length &&
+				typeof irq.resumeHLEBIOSCallIfReady == "function"
+			) {
+				if (irq.resumeHLEBIOSCallIfReady()) {
 					return;
 				}
 			}
-			if (this.irq.halted && this.irq.stepHalt()) {
+			if (irq.halted && irq.stepHalt()) {
 				return;
 			}
-			var instruction =
-				this.instruction ||
-				(this.instruction = this.loadInstruction(
-					gprs[this.PC] - this.instructionWidth
-				));
+			var instruction = this.instruction;
+			if (!instruction) {
+				instruction = this.instruction = this.loadInstruction(
+					gprs[pcIndex] - this.instructionWidth
+				);
+			}
 			if (!instruction.writesPC) {
-				if (instruction.next == null) {
-					instruction.next = this.loadInstruction(gprs[this.PC]);
+				var next = instruction.next;
+				if (next == null) {
+					next = instruction.next = this.loadInstruction(
+						gprs[pcIndex]
+					);
 				}
-				if (
-					instruction.next.next == null &&
-					!instruction.next.writesPC
-				) {
-					instruction.next.next = this.loadInstruction(
-						gprs[this.PC] + this.instructionWidth
+				if (next.next == null && !next.writesPC) {
+					next.next = this.loadInstruction(
+						gprs[pcIndex] + this.instructionWidth
 					);
 				}
 			}
-			gprs[this.PC] += this.instructionWidth;
+			gprs[pcIndex] += this.instructionWidth;
 			this.conditionPassed = true;
 			instruction();
 			if (
-				typeof this.irq.isHLEBIOSCallBlocking == "function" &&
-				this.irq.isHLEBIOSCallBlocking()
+				irq.pendingHLEBIOSCalls &&
+				irq.pendingHLEBIOSCalls.length &&
+				typeof irq.isHLEBIOSCallBlocking == "function" &&
+				irq.isHLEBIOSCallBlocking()
 			) {
 				this.instruction = null;
 				return;
@@ -136,14 +145,14 @@ class ARMCore {
 						instruction.next == null
 					) {
 						instruction.next = this.loadInstruction(
-							gprs[this.PC] - this.instructionWidth
+							gprs[pcIndex] - this.instructionWidth
 						);
 					}
 					this.instruction = instruction.next;
 				}
 			} else {
 				if (this.conditionPassed) {
-					var pc = (gprs[this.PC] &= 0xfffffffe);
+					var pc = (gprs[pcIndex] &= 0xfffffffe);
 					if (this.execMode == this.MODE_ARM) {
 						mmu.wait32(pc);
 						mmu.waitPrefetch32(pc);
@@ -151,7 +160,7 @@ class ARMCore {
 						mmu.wait(pc);
 						mmu.waitPrefetch(pc);
 					}
-					gprs[this.PC] += this.instructionWidth;
+					gprs[pcIndex] += this.instructionWidth;
 					if (!instruction.fixedJump) {
 						this.instruction = null;
 					} else if (this.instruction != null) {
@@ -160,7 +169,7 @@ class ARMCore {
 							instruction.next.page.invalid
 						) {
 							instruction.next = this.loadInstruction(
-								gprs[this.PC] - this.instructionWidth
+								gprs[pcIndex] - this.instructionWidth
 							);
 						}
 						this.instruction = instruction.next;
@@ -169,7 +178,9 @@ class ARMCore {
 					this.instruction = null;
 				}
 			}
-			this.irq.updateTimers();
+			if (!(irq.nextEvent > this.cycles)) {
+				irq.updateTimers();
+			}
 		};
 	}
 	freeze() {

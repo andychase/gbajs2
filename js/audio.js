@@ -1,8 +1,12 @@
+var gameBoyAdvanceAudioScriptURL =
+	typeof document !== "undefined" && document.currentScript
+		? document.currentScript.src
+		: "";
+
 class GameBoyAdvanceAudio {
 	constructor() {
 		window.AudioContext = window.AudioContext || window.webkitAudioContext;
 		if (window.AudioContext) {
-			var self = this;
 			this.context = new AudioContext();
 			this.bufferSize = 0;
 			this.bufferSize = 4096;
@@ -24,18 +28,16 @@ class GameBoyAdvanceAudio {
 				new Float32Array(this.maxSamples)
 			];
 			this.sampleMask = this.maxSamples - 1;
-			if (this.context.createScriptProcessor) {
-				this.jsAudio = this.context.createScriptProcessor(
-					this.bufferSize
-				);
-			} else {
-				this.jsAudio = this.context.createJavaScriptNode(
-					this.bufferSize
-				);
-			}
-			this.jsAudio.onaudioprocess = function (e) {
-				self.audioProcess(e);
-			};
+			this.audioNode = null;
+			this.workletNode = null;
+			this.jsAudio = null;
+			this.audioWorkletPromise = null;
+			this.audioConnected = false;
+			this.audioPaused = false;
+			this.workletGeneration = 0;
+			this.workletReadPointer = 0;
+			this.workletWaitingForData = false;
+			this.workletRequestedSamples = 0;
 		} else {
 			this.context = null;
 		}
@@ -46,6 +48,10 @@ class GameBoyAdvanceAudio {
 		this.SOUND_MAX = 0x400;
 		this.FIFO_MAX = 0x200;
 		this.PSG_MAX = 0x080;
+
+		if (this.context) {
+			this.initializeAudioOutput();
+		}
 	}
 	clear() {
 		this.fifoA = [];
@@ -60,11 +66,7 @@ class GameBoyAdvanceAudio {
 		this.fifoBSample = 0;
 
 		this.enabled = false;
-		if (this.context) {
-			try {
-				this.jsAudio.disconnect(this.context.destination);
-			} catch (e) {}
-		}
+		this.disconnectAudioOutput();
 
 		this.enableChannelA = false;
 		this.enableChannelB = false;
@@ -166,6 +168,219 @@ class GameBoyAdvanceAudio {
 		this.writeSquareChannelFC(0, 0);
 		this.writeSquareChannelFC(1, 0);
 		this.writeChannel4FC(0);
+		this.resetWorkletQueue();
+	}
+	get masterEnable() {
+		return this._masterEnable !== false;
+	}
+	set masterEnable(enabled) {
+		this._masterEnable = !!enabled;
+		if (this.workletNode) {
+			// Muting discards queued output so unmuting does not replay stale audio.
+			this.workletReadPointer = this.samplePointer;
+			this.workletWaitingForData = false;
+			this.workletRequestedSamples = 0;
+			this.sendWorkletMessage({
+				type: "enabled",
+				enabled: this._masterEnable,
+				generation: this.workletGeneration,
+				ratio: this.resampleRatio
+			});
+		}
+	}
+	initializeAudioOutput() {
+		if (
+			this.context.audioWorklet &&
+			typeof window.AudioWorkletNode === "function"
+		) {
+			var moduleURL = "js/audio-worklet.js";
+			try {
+				if (gameBoyAdvanceAudioScriptURL) {
+					moduleURL = new URL(
+						"audio-worklet.js",
+						gameBoyAdvanceAudioScriptURL
+					).toString();
+				}
+				var self = this;
+				this.audioWorkletPromise = this.context.audioWorklet
+					.addModule(moduleURL)
+					.then(function () {
+						self.workletNode = new window.AudioWorkletNode(
+							self.context,
+							"gba-audio-processor",
+							{
+								numberOfInputs: 0,
+								numberOfOutputs: 1,
+								outputChannelCount: [2]
+							}
+						);
+						self.audioNode = self.workletNode;
+						self.workletNode.addEventListener(
+							"processorerror",
+							function () {
+								self.fallbackFromAudioWorklet();
+							}
+						);
+						self.workletNode.port.onmessage = function (event) {
+							self.handleAudioWorkletMessage(event.data);
+						};
+						self.resetWorkletQueue();
+						self.connectAudioOutput();
+					})
+					.catch(function () {
+						self.initializeScriptProcessor();
+					});
+				return;
+			} catch (error) {
+				// Fall back to ScriptProcessorNode if worklet setup is unavailable.
+			}
+		}
+		this.initializeScriptProcessor();
+	}
+	fallbackFromAudioWorklet() {
+		var failedNode = this.workletNode;
+		if (!failedNode) {
+			return;
+		}
+		this.disconnectAudioOutput();
+		this.workletNode = null;
+		this.audioNode = null;
+		this.workletWaitingForData = false;
+		this.workletRequestedSamples = 0;
+		this.outputPointer = this.samplePointer;
+		try {
+			failedNode.port.close();
+		} catch (error) {
+			// Closing a failed worklet port is best-effort.
+		}
+		this.initializeScriptProcessor();
+	}
+	sendWorkletMessage(message, transfer) {
+		if (!this.workletNode) {
+			return false;
+		}
+		try {
+			this.workletNode.port.postMessage(message, transfer || []);
+			return true;
+		} catch (error) {
+			this.fallbackFromAudioWorklet();
+			return false;
+		}
+	}
+	initializeScriptProcessor() {
+		if (this.audioNode || !this.context) {
+			return;
+		}
+		var createProcessor =
+			this.context.createScriptProcessor ||
+			this.context.createJavaScriptNode;
+		if (!createProcessor) {
+			return;
+		}
+		var self = this;
+		this.jsAudio = createProcessor.call(this.context, this.bufferSize, 0, 2);
+		this.jsAudio.onaudioprocess = function (event) {
+			self.audioProcess(event);
+		};
+		this.audioNode = this.jsAudio;
+		this.connectAudioOutput();
+	}
+	connectAudioOutput() {
+		if (
+			!this.audioNode ||
+			this.audioConnected ||
+			!this.enabled ||
+			this.audioPaused
+		) {
+			return;
+		}
+		try {
+			this.audioNode.connect(this.context.destination);
+			this.audioConnected = true;
+		} catch (error) {
+			// A failed graph connection should not break emulation.
+		}
+	}
+	disconnectAudioOutput() {
+		if (!this.audioNode || !this.audioConnected) {
+			return;
+		}
+		try {
+			this.audioNode.disconnect(this.context.destination);
+		} catch (error) {
+			// The node may already have been disconnected by the browser.
+		}
+		this.audioConnected = false;
+	}
+	resetWorkletQueue() {
+		if (!this.workletNode) {
+			return;
+		}
+		this.workletReadPointer = this.samplePointer;
+		this.workletWaitingForData = false;
+		this.workletRequestedSamples = 0;
+		++this.workletGeneration;
+		this.sendWorkletMessage({
+			type: "reset",
+			generation: this.workletGeneration,
+			enabled: this.masterEnable,
+			ratio: this.resampleRatio
+		});
+	}
+	handleAudioWorkletMessage(message) {
+		if (
+			!this.workletNode ||
+			!message ||
+			message.type !== "need-data" ||
+			message.generation !== this.workletGeneration
+		) {
+			return;
+		}
+		this.workletWaitingForData = true;
+		this.workletRequestedSamples = Math.max(
+			this.workletRequestedSamples,
+			Math.max(1, message.minSamples | 0)
+		);
+		this.flushWorkletSamples();
+	}
+	flushWorkletSamples() {
+		if (
+			!this.workletNode ||
+			!this.workletWaitingForData ||
+			!this.masterEnable
+		) {
+			return;
+		}
+		var available =
+			(this.samplePointer - this.workletReadPointer) & this.sampleMask;
+		var count = Math.min(available, this.workletRequestedSamples);
+		if (!count) {
+			// The emulator produces audio in frame-sized bursts. Keep the
+			// worklet request pending and answer it after the next frame instead
+			// of sending empty messages on every audio callback.
+			return;
+		}
+		var left = new Float32Array(count);
+		var right = new Float32Array(count);
+		var pointer = this.workletReadPointer;
+		for (var i = 0; i < count; ++i) {
+			left[i] = this.buffers[0][pointer];
+			right[i] = this.buffers[1][pointer];
+			pointer = (pointer + 1) & this.sampleMask;
+		}
+		this.workletReadPointer = pointer;
+		this.workletWaitingForData = false;
+		this.workletRequestedSamples = 0;
+		this.sendWorkletMessage(
+			{
+				type: "samples",
+				generation: this.workletGeneration,
+				ratio: this.resampleRatio,
+				left: left,
+				right: right
+			},
+			[left.buffer, right.buffer]
+		);
 	}
 	freeze() {
 		return {
@@ -214,17 +429,22 @@ class GameBoyAdvanceAudio {
 		this.resampleRatio = this.context
 			? this.sampleRate / this.context.sampleRate
 			: 1;
+		if (this.workletNode) {
+			this.sendWorkletMessage({
+				type: "ratio",
+				generation: this.workletGeneration,
+				ratio: this.resampleRatio
+			});
+		}
 	}
 	pause(paused) {
 		if (this.context) {
 			if (paused) {
-				try {
-					this.jsAudio.disconnect(this.context.destination);
-				} catch (e) {
-					// Sigh
-				}
-			} else if (this.enabled) {
-				this.jsAudio.connect(this.context.destination);
+				this.audioPaused = true;
+				this.disconnectAudioOutput();
+			} else {
+				this.audioPaused = false;
+				this.connectAudioOutput();
 			}
 		}
 	}
@@ -365,11 +585,9 @@ class GameBoyAdvanceAudio {
 		this.core.irq.pollNextEvent();
 		if (this.context) {
 			if (value) {
-				this.jsAudio.connect(this.context.destination);
+				this.connectAudioOutput();
 			} else {
-				try {
-					this.jsAudio.disconnect(this.context.destination);
-				} catch (e) {}
+				this.disconnectAudioOutput();
 			}
 		}
 	}
@@ -458,6 +676,13 @@ class GameBoyAdvanceAudio {
 		this.resampleRatio = this.context
 			? this.sampleRate / this.context.sampleRate
 			: 1;
+		if (this.workletNode) {
+			this.sendWorkletMessage({
+				type: "ratio",
+				generation: this.workletGeneration,
+				ratio: this.resampleRatio
+			});
+		}
 		if (this.enabled) {
 			this.nextSample = lastSampleCycle + this.sampleInterval;
 			this.updateTimers();

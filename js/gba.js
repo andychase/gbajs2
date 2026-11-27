@@ -231,6 +231,12 @@ class GameBoyAdvance {
 	}
 	advanceFrame() {
 		this.step();
+		if (
+			this.audio &&
+			typeof this.audio.flushWorkletSamples == "function"
+		) {
+			this.audio.flushWorkletSamples();
+		}
 		if (this.seenSave) {
 			if (!this.mmu.saveNeedsFlush()) {
 				this.storeSavedata();

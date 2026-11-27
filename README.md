@@ -14,8 +14,19 @@ See the [issues page](https://github.com/andychase/gbajs2/issues) for feature su
 * Acceptable performance on modern browsers
 * Pure javascript, allowing easy API access
 * Realtime clock gamepad support (Pokemon Ruby)
+* Standard-layout gamepad input for the D-pad, left stick, face buttons,
+  shoulder buttons, Start, and Select
 * Save games
 * Optional local loading of a full 16 KiB GBA BIOS for BIOS services
+
+Connect a standard-layout gamepad and press a button once so the browser can
+detect it. The D-pad and left stick control movement. The right face button
+maps to GBA A, the bottom face button to GBA B, and the shoulder and center
+buttons to L/R and Select/Start. Keyboard controls remain available.
+
+Use the on-screen mapping table to change either the keyboard key or gamepad
+control for each GBA button. Gamepad mappings can use buttons or stick
+directions and are saved in the browser when local storage is available.
 
 ### Battery saves
 

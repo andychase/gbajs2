@@ -1,7 +1,7 @@
-<html>
+<html lang="zh-CN">
 	<head>
 		<meta http-equiv="Content-Type" content="text/html; charset=UTF-8" />
-		<title>gbajs2</title>
+		<title>GBA.js - Game Boy Advance 模拟器</title>
 		<link rel="stylesheet" href="resources/main.css" />
 		<script src="js/util.js"></script>
 		<script src="js/core.js"></script>
@@ -50,8 +50,157 @@
 				gba = null;
 			}
 
+			function keyboardMappingLabel(keycode) {
+				const labels = {
+					9: 'Tab',
+					13: 'Enter',
+					16: 'Shift',
+					17: 'Ctrl',
+					18: 'Alt',
+					27: 'Escape',
+					32: 'Space',
+					37: '←',
+					38: '↑',
+					39: '→',
+					40: '↓',
+					220: '\\'
+				};
+				if (labels[keycode]) {
+					return labels[keycode];
+				}
+				if ((keycode >= 48 && keycode <= 57) || (keycode >= 65 && keycode <= 90)) {
+					return String.fromCharCode(keycode);
+				}
+				if (keycode >= 112 && keycode <= 123) {
+					return 'F' + (keycode - 111);
+				}
+				return '按键 ' + keycode;
+			}
+
+			function gamepadMappingLabel(mapping) {
+				if (!mapping) {
+					return '未设置';
+				}
+				let label;
+				if (mapping.type === 'axis') {
+					const directions = {
+						0: mapping.direction < 0 ? '←' : '→',
+						1: mapping.direction < 0 ? '↑' : '↓',
+						2: mapping.direction < 0 ? '←' : '→',
+						3: mapping.direction < 0 ? '↑' : '↓'
+					};
+					label = (mapping.index < 2 ? '左摇杆 ' : '右摇杆 ') + directions[mapping.index];
+				} else {
+					const buttons = {
+						0: '下方键',
+						1: '右侧键',
+						2: '左侧键',
+						3: '上方键',
+						4: '左肩键',
+						5: '右肩键',
+						6: '左扳机',
+						7: '右扳机',
+						8: '选择键',
+						9: '开始键',
+						10: '左摇杆按下',
+						11: '右摇杆按下',
+						12: '十字键 ↑',
+						13: '十字键 ↓',
+						14: '十字键 ←',
+						15: '十字键 →',
+						16: '中央键'
+					};
+					label = buttons[mapping.index] || '按键 ' + mapping.index;
+				}
+			return mapping.alternate
+				? label + ' / ' + gamepadMappingLabel(mapping.alternate)
+				: label;
+			}
+
+			function renderInputMappings() {
+				if (!gba || !gba.keypad) {
+					return;
+				}
+				const ids = ['UP', 'DOWN', 'LEFT', 'RIGHT', 'A', 'B', 'L', 'R', 'START', 'SELECT'];
+				const names = {
+					UP: '上', DOWN: '下', LEFT: '左', RIGHT: '右',
+					A: 'A', B: 'B', L: 'L', R: 'R', START: '开始', SELECT: '选择'
+				};
+				for (let i = 0; i < ids.length; ++i) {
+					const id = ids[i];
+					const keyboardButton = document.getElementById('keyboard-binding-' + id);
+					const gamepadButton = document.getElementById('gamepad-binding-' + id);
+					const waitingForKeyboard = gba.keypad.remappingKeyId === id;
+					const waitingForGamepad = gba.keypad.remappingGamepadId === id;
+					keyboardButton.textContent = waitingForKeyboard
+						? '请按下按键…'
+						: keyboardMappingLabel(gba.keypad.getKeycode(id));
+					gamepadButton.textContent = waitingForGamepad
+						? '请按下手柄按键…'
+						: gamepadMappingLabel(gba.keypad.gamepadMappings[id]);
+					keyboardButton.setAttribute('aria-pressed', waitingForKeyboard);
+					gamepadButton.setAttribute('aria-pressed', waitingForGamepad);
+					keyboardButton.setAttribute('aria-label', '修改' + names[id] + '的键盘按键');
+					gamepadButton.setAttribute('aria-label', '修改' + names[id] + '的手柄按键');
+				}
+				const status = document.getElementById('mapping-status');
+				if (gba.keypad.remappingKeyId) {
+					status.textContent = '请按下要绑定的键，再点一次可取消。';
+				} else if (gba.keypad.remappingGamepadId) {
+					status.textContent = '请按下手柄按键或推动摇杆，再点一次可取消。';
+				} else {
+					status.textContent = '修改会自动保存在当前浏览器。';
+				}
+			}
+
+			function beginKeyboardRemap(keyId) {
+				if (!gba || !gba.keypad) {
+					return;
+				}
+				if (gba.keypad.remappingKeyId === keyId) {
+					gba.keypad.cancelRemapping();
+					return;
+				}
+				gba.keypad.initKeycodeRemap(keyId);
+			}
+
+			function beginGamepadRemap(keyId) {
+				if (!gba || !gba.keypad) {
+					return;
+				}
+				if (gba.keypad.remappingGamepadId === keyId) {
+					gba.keypad.cancelRemapping();
+					return;
+				}
+				if (!gba.keypad.initGamepadRemap(keyId)) {
+					return;
+				}
+				function pollForGamepadMapping() {
+					if (!gba || !gba.keypad.remappingGamepadId) {
+						return;
+					}
+					gba.keypad.pollGamepads();
+					if (gba.keypad.remappingGamepadId) {
+						if (typeof window.requestAnimationFrame === 'function') {
+							window.requestAnimationFrame(pollForGamepadMapping);
+						} else {
+							window.setTimeout(pollForGamepadMapping, 16);
+						}
+					}
+				}
+				pollForGamepadMapping();
+			}
+
+			function restoreDefaultMappings() {
+				if (gba && gba.keypad) {
+					gba.keypad.resetInputMappings();
+				}
+			}
+
 			window.onload = function () {
 				if (gba && FileReader) {
+					gba.keypad.onMappingChange = renderInputMappings;
+					renderInputMappings();
 					let canvas = document.getElementById('screen');
 					gba.setCanvas(canvas);
 
@@ -76,6 +225,7 @@
 				} else {
 					let dead = document.getElementById('controls');
 					dead.parentElement.removeChild(dead);
+					document.getElementById('gameinfo').hidden = true;
 				}
 			};
 
@@ -118,10 +268,10 @@
 				let dead = document.getElementById('loader');
 				dead.value = '';
 				let load = document.getElementById('select');
-				load.textContent = 'Loading...';
+				load.textContent = '正在加载…';
 				load.removeAttribute('onclick');
 				let pause = document.getElementById('pause');
-				pause.textContent = 'PAUSE';
+				pause.textContent = '暂停';
 				gba.loadRomFromFile(file, function (result) {
 					if (result) {
 						let pending = Promise.resolve();
@@ -136,9 +286,9 @@
 						};
 						pending.then(start, start);
 					} else {
-						load.textContent = 'FAILED';
+						load.textContent = '加载失败';
 						setTimeout(function () {
-							load.textContent = 'SELECT';
+							load.textContent = '选择游戏';
 							load.onclick = function () {
 								document.getElementById('loader').click();
 							};
@@ -153,18 +303,18 @@
 				}
 				let status = document.getElementById('bios-status');
 				document.getElementById('biosloader').value = '';
-				status.textContent = 'Reading BIOS…';
+				status.textContent = '正在读取 BIOS…';
 				let reader = new FileReader();
 				reader.onload = function (event) {
 					try {
 						gba.setBios(event.target.result, true);
-						status.textContent = 'Using selected BIOS';
+						status.textContent = '已使用所选 BIOS';
 					} catch (error) {
-						status.textContent = 'BIOS must be exactly 16 KiB';
+						status.textContent = 'BIOS 文件大小必须为 16 KiB';
 					}
 				};
 				reader.onerror = function () {
-					status.textContent = 'Could not read BIOS file';
+					status.textContent = '无法读取 BIOS 文件';
 				};
 				reader.readAsArrayBuffer(file);
 			}
@@ -173,7 +323,7 @@
 				gba.pause();
 				gba.reset();
 				let load = document.getElementById('select');
-				load.textContent = 'SELECT';
+				load.textContent = '选择游戏';
 				let crash = document.getElementById('crash');
 				if (crash) {
 					let context = gba.targetCanvas.getContext('2d');
@@ -201,15 +351,15 @@
 				}
 				document.getElementById('saveloader').value = '';
 				setSavedataStatus(
-					'Save selected. It will be applied after you select a ROM.'
+					'存档已选中，选择游戏后会自动导入。'
 				);
 				runCommands.push(function () {
-					setSavedataStatus('Loading save…');
+					setSavedataStatus('正在导入存档…');
 					return gba.loadSavedataFromFile(file).then(function (loaded) {
 						setSavedataStatus(
 							loaded
-								? 'Save loaded.'
-								: 'Could not load save. Check the ROM and .sav file.'
+							? '存档已导入。'
+							: '存档导入失败，请检查游戏与存档文件。'
 						);
 						return loaded;
 					});
@@ -230,14 +380,14 @@
 					} else {
 						gba.runStable();
 					}
-					e.textContent = 'PAUSE';
+					e.textContent = '暂停';
 				} else {
 					if (debug && debug.gbaCon) {
 						debug.gbaCon.pause();
 					} else {
 						gba.pause();
 					}
-					e.textContent = 'UNPAUSE';
+					e.textContent = '继续';
 				}
 			}
 
@@ -338,173 +488,111 @@
 				}
 			}
 
-			document.addEventListener(
-				'webkitfullscreenchange',
-				function () {
-					let canvas = document.getElementById('screen');
-					if (document.webkitIsFullScreen) {
-						canvas.setAttribute(
-							'height',
-							document.body.offsetHeight
-						);
-						canvas.setAttribute(
-							'width',
-							(document.body.offsetHeight / 2) * 3
-						);
-						canvas.setAttribute('style', 'margin: 0');
-					} else {
-						canvas.setAttribute('height', 320);
-						canvas.setAttribute('width', 480);
-						canvas.removeAttribute('style');
-					}
-				},
-				false
-			);
-
 			const fullScreen = () => {
-				document.getElementById('screen').requestFullscreen();
+				let canvas = document.getElementById('screen');
+				let requestFullscreen =
+					canvas.requestFullscreen || canvas.webkitRequestFullscreen;
+				if (requestFullscreen) {
+					requestFullscreen.call(canvas);
+				}
 			};
 		</script>
 	</head>
 	<body>
-		<canvas id="screen" width="480" height="320"></canvas>
-		<section id="gameinfo">
-			<p>The Game Boy Advance's buttons are mapped as follows:</p>
-			<table id="mapping">
-				<tr>
-					<td>Up</td>
-					<td>Up</td>
-				</tr>
-				<tr>
-					<td>Down</td>
-					<td>Down</td>
-				</tr>
-				<tr>
-					<td>Left</td>
-					<td>Left</td>
-				</tr>
-				<tr>
-					<td>Right</td>
-					<td>Right</td>
-				</tr>
-				<tr>
-					<td>A</td>
-					<td>Z</td>
-				</tr>
-				<tr>
-					<td>B</td>
-					<td>X</td>
-				</tr>
-				<tr>
-					<td>L</td>
-					<td>A</td>
-				</tr>
-				<tr>
-					<td>R</td>
-					<td>S</td>
-				</tr>
-				<tr>
-					<td>Start</td>
-					<td>Enter</td>
-				</tr>
-				<tr>
-					<td>Select</td>
-					<td>\</td>
-				</tr>
-			</table>
-		</section>
-		<section id="controls">
-			<p id="savedata-status" role="status" aria-live="polite" hidden></p>
-			<div id="preload">
-				<button
-					class="bigbutton"
-					id="select"
-					onclick="document.getElementById('loader').click()"
-				>
-					SELECT
-				</button>
-				<input
-					id="loader"
-					type="file"
-					accept=".gba"
-					onchange="run(this.files[0]);"
-				/>
-				<button onclick="document.getElementById('biosloader').click()">
-					Load BIOS (Optional)
-				</button>
-				<input
-					id="biosloader"
-					type="file"
-					accept=".bin"
-					onchange="loadBiosFromFile(this.files[0]);"
-				/>
-				<span id="bios-status">Using built-in BIOS</span>
-				<button onclick="document.getElementById('saveloader').click()">
-					Upload Savegame
-				</button>
-				<input
-					id="saveloader"
-					type="file"
-					accept=".sav,.srm,.bin"
-					onchange="uploadSavedataPending(this.files[0]);"
-				/>
-			</div>
-			<div id="ingame" class="hidden">
-				<button id="pause" class="bigbutton" onclick="togglePause()">
-					PAUSE
-				</button>
-				<button class="bigbutton" onclick="reset()">RESET</button>
-				<button onclick="gba.downloadSavedata()">
-					Download Savegame
-				</button>
-				<button onclick="screenshot()">Screenshot</button>
-				<button onclick="fullScreen()">Full screen</button>
-				<label id="pixelated">
-					<input
-						type="checkbox"
-						onchange="setPixelated(this.checked)"
-					/>
-					<p>Pixelated</p>
-				</label>
-				<div id="sound">
-					<input
-						type="checkbox"
-						onchange="gba.audio.masterEnable = this.checked; if (gba.audio.context.state !== 'running') {gba.audio.context.resume();}"
-					/>
-					<p>Sound</p>
-					<input
-						type="range"
-						min="0"
-						max="1"
-						value="1"
-						step="any"
-						onchange="setVolume(this.value)"
-						oninput="setVolume(this.value)"
-					/>
+		<div class="app-shell">
+			<header class="app-header">
+				<div class="brand">
+					<strong>GBA.js</strong>
+					<span>Game Boy Advance 模拟器</span>
 				</div>
-				<p id="openDebug" onclick="enableDebug()">Debugger</p>
-			</div>
-		</section>
-		<section id="instructions">
-			<p>
-				For legal reasons, GBA.js is presented without any included
-				games. Please click Select below to choose a Game Boy Advance
-				game image from your hard drive that you'd like to play. The
-				games must be uncompressed, so unzip them as needed.
-			</p>
-			<p>
-				Please note that this is a beta and there might be compatibility
-				problems. More information and a link to a compatibility table
-				can be found on the sidebar. If you're feeling daring, please
-				submit problem reports to the GitHub page.
-			</p>
-			<p>
-				For better compatibility with games that use BIOS sound features,
-				load your own 16 KiB GBA BIOS file before selecting a game.
-			</p>
-		</section>
-		<footer style="float: left">
-			© 2012 – 2013 <a href="http://endrift.com/">Endrift</a>
-		</footer>
+				<p>键盘或手柄，都可以开始游戏</p>
+			</header>
+
+			<main class="app-layout">
+				<div class="play-column">
+					<section class="console" aria-label="游戏画面">
+						<canvas id="screen" width="480" height="320" aria-label="游戏画面"></canvas>
+					</section>
+
+					<section id="controls" class="panel game-panel">
+						<div class="panel-heading">
+							<div>
+								<h1>游戏</h1>
+							</div>
+						</div>
+						<p id="savedata-status" class="status-message" role="status" aria-live="polite" hidden></p>
+						<div id="preload">
+							<button class="primary-action" id="select" type="button" onclick="document.getElementById('loader').click()">选择游戏</button>
+							<input id="loader" type="file" accept=".gba" onchange="run(this.files[0]);" />
+							<div class="secondary-actions">
+								<button type="button" onclick="document.getElementById('biosloader').click()">加载 BIOS（可选）</button>
+								<button type="button" onclick="document.getElementById('saveloader').click()">导入存档</button>
+							</div>
+							<input id="biosloader" type="file" accept=".bin" onchange="loadBiosFromFile(this.files[0]);" />
+							<span id="bios-status" class="muted-status">使用内置 BIOS</span>
+							<input id="saveloader" type="file" accept=".sav,.srm,.bin" onchange="uploadSavedataPending(this.files[0]);" />
+						</div>
+						<div id="ingame" class="hidden">
+							<div class="game-actions">
+								<button id="pause" class="primary-action" type="button" onclick="togglePause()">暂停</button>
+								<button type="button" onclick="reset()">重新开始</button>
+								<button type="button" onclick="gba.downloadSavedata()">导出存档</button>
+								<button type="button" onclick="screenshot()">截图</button>
+								<button type="button" onclick="fullScreen()">全屏</button>
+								<button id="openDebug" type="button" onclick="enableDebug()">调试器</button>
+							</div>
+							<div class="play-options">
+								<label id="pixelated" class="option-toggle">
+									<input type="checkbox" onchange="setPixelated(this.checked)" />
+									<span>像素显示</span>
+								</label>
+								<div id="sound" class="sound-control">
+									<label><input type="checkbox" onchange="gba.audio.masterEnable = this.checked; if (gba.audio.context.state !== 'running') {gba.audio.context.resume();}" /><span>声音</span></label>
+									<input aria-label="音量" type="range" min="0" max="1" value="1" step="any" onchange="setVolume(this.value)" oninput="setVolume(this.value)" />
+								</div>
+							</div>
+						</div>
+					</section>
+
+					<section id="instructions" class="panel instructions-panel">
+						<h2>开始使用</h2>
+						<p>选择一个未压缩的 GBA 游戏文件（.gba）即可开始。</p>
+						<p>可选：导入 .sav 存档，或加载自己的 16 KiB BIOS。</p>
+					</section>
+				</div>
+
+				<aside class="settings-column">
+					<section id="gameinfo" class="panel mapping-panel">
+						<div class="panel-heading">
+							<div>
+								<h2>按键设置</h2>
+							</div>
+							<button id="reset-mappings" type="button" onclick="restoreDefaultMappings()">恢复默认</button>
+						</div>
+						<p class="panel-description">点击按键后，再按下新的键盘或手柄按键</p>
+						<table id="mapping">
+							<thead><tr><th>GBA</th><th>键盘</th><th>手柄</th></tr></thead>
+							<tbody>
+								<tr><th scope="row">上</th><td><button id="keyboard-binding-UP" class="mapping-button" type="button" onclick="beginKeyboardRemap('UP')">↑</button></td><td><button id="gamepad-binding-UP" class="mapping-button" type="button" onclick="beginGamepadRemap('UP')">十字键 ↑</button></td></tr>
+								<tr><th scope="row">下</th><td><button id="keyboard-binding-DOWN" class="mapping-button" type="button" onclick="beginKeyboardRemap('DOWN')">↓</button></td><td><button id="gamepad-binding-DOWN" class="mapping-button" type="button" onclick="beginGamepadRemap('DOWN')">十字键 ↓</button></td></tr>
+								<tr><th scope="row">左</th><td><button id="keyboard-binding-LEFT" class="mapping-button" type="button" onclick="beginKeyboardRemap('LEFT')">←</button></td><td><button id="gamepad-binding-LEFT" class="mapping-button" type="button" onclick="beginGamepadRemap('LEFT')">十字键 ←</button></td></tr>
+								<tr><th scope="row">右</th><td><button id="keyboard-binding-RIGHT" class="mapping-button" type="button" onclick="beginKeyboardRemap('RIGHT')">→</button></td><td><button id="gamepad-binding-RIGHT" class="mapping-button" type="button" onclick="beginGamepadRemap('RIGHT')">十字键 →</button></td></tr>
+								<tr><th scope="row">A</th><td><button id="keyboard-binding-A" class="mapping-button" type="button" onclick="beginKeyboardRemap('A')">Z</button></td><td><button id="gamepad-binding-A" class="mapping-button" type="button" onclick="beginGamepadRemap('A')">右侧键</button></td></tr>
+								<tr><th scope="row">B</th><td><button id="keyboard-binding-B" class="mapping-button" type="button" onclick="beginKeyboardRemap('B')">X</button></td><td><button id="gamepad-binding-B" class="mapping-button" type="button" onclick="beginGamepadRemap('B')">下方键</button></td></tr>
+								<tr><th scope="row">L</th><td><button id="keyboard-binding-L" class="mapping-button" type="button" onclick="beginKeyboardRemap('L')">A</button></td><td><button id="gamepad-binding-L" class="mapping-button" type="button" onclick="beginGamepadRemap('L')">左肩键</button></td></tr>
+								<tr><th scope="row">R</th><td><button id="keyboard-binding-R" class="mapping-button" type="button" onclick="beginKeyboardRemap('R')">S</button></td><td><button id="gamepad-binding-R" class="mapping-button" type="button" onclick="beginGamepadRemap('R')">右肩键</button></td></tr>
+								<tr><th scope="row">开始</th><td><button id="keyboard-binding-START" class="mapping-button" type="button" onclick="beginKeyboardRemap('START')">Enter</button></td><td><button id="gamepad-binding-START" class="mapping-button" type="button" onclick="beginGamepadRemap('START')">开始键</button></td></tr>
+								<tr><th scope="row">选择</th><td><button id="keyboard-binding-SELECT" class="mapping-button" type="button" onclick="beginKeyboardRemap('SELECT')">\</button></td><td><button id="gamepad-binding-SELECT" class="mapping-button" type="button" onclick="beginGamepadRemap('SELECT')">选择键</button></td></tr>
+							</tbody>
+						</table>
+						<p id="mapping-status" class="mapping-status" role="status" aria-live="polite">修改会自动保存在当前浏览器。</p>
+					</section>
+				</aside>
+			</main>
+
+			<footer class="app-footer">
+				© 2012–2013 <a href="http://endrift.com/">Endrift</a>
+			</footer>
+		</div>
 	</body>
 </html>
