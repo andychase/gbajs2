@@ -226,22 +226,26 @@ test("frame pacing follows the GBA refresh period without millisecond drift", ()
 	const previousSetTimeout = context.window.setTimeout;
 	const previousQueueFrame = context.window.queueFrame;
 	const previousAddEventListener = context.window.addEventListener;
+	const previousPerformance = context.window.performance;
 	const delays = [];
+	let now = 1000;
 	context.window.setTimeout = (callback, delay) => {
 		delays.push(delay);
+		now += delay + 1;
 		return delays.length;
 	};
+	context.window.performance = { now: () => now };
 	context.window.addEventListener = () => {};
 	try {
 		const gba = new GBA();
 		const framePeriod = (gba.video.TOTAL_LENGTH * 1000) / 16777216;
 		assert.equal(gba.throttle, framePeriod);
+		const startedAt = now;
 		for (let i = 0; i < 6000; ++i) {
 			context.window.queueFrame(() => {});
 		}
-		assert.ok(delays.every(delay => delay === 16 || delay === 17));
-		const elapsed = delays.reduce((total, delay) => total + delay, 0);
-		assert.ok(Math.abs(elapsed - framePeriod * delays.length) < 1);
+		assert.ok(delays.every(delay => delay >= 0 && delay <= 17));
+		assert.ok(Math.abs(now - startedAt - framePeriod * delays.length) < 2);
 	} finally {
 		if (previousSetTimeout === undefined) {
 			delete context.window.setTimeout;
@@ -257,6 +261,11 @@ test("frame pacing follows the GBA refresh period without millisecond drift", ()
 			delete context.window.addEventListener;
 		} else {
 			context.window.addEventListener = previousAddEventListener;
+		}
+		if (previousPerformance === undefined) {
+			delete context.window.performance;
+		} else {
+			context.window.performance = previousPerformance;
 		}
 	}
 });

@@ -63,20 +63,26 @@ class GameBoyAdvance {
 
 		this.queue = null;
 		this.reportFPS = null;
-		// Pace emulated frames at the GBA refresh rate (280,896 cycles at
-		// 16,777,216 Hz). Carry fractional milliseconds across timers because
-		// browser setTimeout implementations may round each delay to an integer.
+		// Pace frames against absolute deadlines at the GBA refresh rate
+		// (280,896 cycles at 16,777,216 Hz) so timer latency does not accumulate.
 		this.throttle = (this.video.TOTAL_LENGTH * 1000) / 16777216;
-		this.throttleRemainder = 0;
+		this.nextFrameDeadline = 0;
 
 		var self = this;
 		window.queueFrame = function (f) {
-			var delay = Math.floor(self.throttle);
-			self.throttleRemainder += self.throttle - delay;
-			if (self.throttleRemainder >= 1) {
-				++delay;
-				--self.throttleRemainder;
+			var now =
+				window.performance &&
+				typeof window.performance.now == "function"
+					? window.performance.now()
+					: Date.now();
+			if (
+				!self.nextFrameDeadline ||
+				now - self.nextFrameDeadline >= self.throttle
+			) {
+				self.nextFrameDeadline = now;
 			}
+			self.nextFrameDeadline += self.throttle;
+			var delay = Math.max(0, Math.ceil(self.nextFrameDeadline - now));
 			self.queue = window.setTimeout(f, delay);
 		};
 
@@ -258,6 +264,7 @@ class GameBoyAdvance {
 		this.running = true;
 		this.runGeneration = (this.runGeneration || 0) + 1;
 		var runGeneration = this.runGeneration;
+		this.nextFrameDeadline = 0;
 		var runIsActive = function () {
 			return (
 				self.running &&
