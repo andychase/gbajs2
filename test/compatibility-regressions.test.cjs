@@ -270,6 +270,47 @@ test("frame pacing follows the GBA refresh period without millisecond drift", ()
 	}
 });
 
+test("frame pacing catches up without adding waits when emulation falls behind", () => {
+	const previousSetTimeout = context.window.setTimeout;
+	const previousPerformance = context.window.performance;
+	const previousAddEventListener = context.window.addEventListener;
+	const delays = [];
+	let now = 1000;
+	context.window.setTimeout = (callback, delay) => {
+		delays.push(delay);
+		now += delay + 1;
+		return delays.length;
+	};
+	context.window.performance = { now: () => now };
+	context.window.addEventListener = () => {};
+	try {
+		new GBA();
+		for (let i = 0; i < 10; ++i) {
+			context.window.queueFrame(() => {});
+			now += 20;
+		}
+		assert.equal(delays[0], 17);
+		assert.ok(delays.slice(1).every(delay => delay === 0));
+	} finally {
+		if (previousSetTimeout === undefined) {
+			delete context.window.setTimeout;
+		} else {
+			context.window.setTimeout = previousSetTimeout;
+		}
+		if (previousPerformance === undefined) {
+			delete context.window.performance;
+		} else {
+			context.window.performance = previousPerformance;
+		}
+		if (previousAddEventListener === undefined) {
+			delete context.window.addEventListener;
+		} else {
+			context.window.addEventListener = previousAddEventListener;
+		}
+	}
+});
+
+
 test("stable playback prevents duplicate loops and stale callbacks after resume", () => {
 	const callbacks = [];
 	const previousQueueFrame = context.queueFrame;

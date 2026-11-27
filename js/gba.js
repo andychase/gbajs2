@@ -77,7 +77,8 @@ class GameBoyAdvance {
 					: Date.now();
 			if (
 				!self.nextFrameDeadline ||
-				now - self.nextFrameDeadline >= self.throttle
+				(window.document && window.document.hidden) ||
+				now - self.nextFrameDeadline >= self.throttle * 4
 			) {
 				self.nextFrameDeadline = now;
 			}
