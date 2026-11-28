@@ -703,22 +703,30 @@ class GameBoyAdvanceMMU {
 		return frost;
 	}
 	defrost(frost) {
-		this.memory[this.REGION_WORKING_RAM].replaceData(frost.ram);
-		this.memory[this.REGION_WORKING_IRAM].replaceData(frost.iram);
 		var saveSnapshot = frost && frost.savedata;
+		var hasSavedataSnapshot = !!(
+			frost &&
+			Object.prototype.hasOwnProperty.call(frost, "savedata")
+		);
 		var restoredSavedataState = false;
 		var expectedSaveType = this.save instanceof SRAMSavedata
 			? "sram"
 			: this.save instanceof FlashSavedata
 				? "flash"
 				: this.save instanceof EEPROMSavedata
-					? "eeprom"
-					: null;
-		if (
-			expectedSaveType &&
-			saveSnapshot &&
-			saveSnapshot.type === expectedSaveType
-		) {
+				? "eeprom"
+				: null;
+		var savedataView = null;
+		if (hasSavedataSnapshot) {
+			if (
+				!expectedSaveType ||
+				!saveSnapshot ||
+				saveSnapshot.type !== expectedSaveType
+			) {
+				throw new TypeError(
+					"Save-state cartridge data does not match the loaded cartridge"
+				);
+			}
 			var savedataBytes = saveSnapshot.data;
 			var isSavedataArrayBuffer =
 				savedataBytes instanceof ArrayBuffer ||
@@ -732,96 +740,107 @@ class GameBoyAdvanceMMU {
 						savedataBytes.byteLength
 					)
 					: null;
-			if (
-				savedataView &&
-				savedataView.byteLength === this.save.buffer.byteLength
-			) {
-				var savedataBuffer = savedataView.buffer.slice(
-					savedataView.byteOffset,
-					savedataView.byteOffset + savedataView.byteLength
-				);
-				this.save.replaceData(savedataBuffer);
-				restoredSavedataState = true;
-				if (expectedSaveType === "flash") {
-					var flash = this.save;
-					flash.bank =
-						saveSnapshot.bank === 1 && flash.bank1
-							? flash.bank1
-							: flash.bank0;
-					flash.idMode = saveSnapshot.idMode === true;
-					flash.first = validSavedataStateValue(
-						saveSnapshot.first,
-						0xff
-					)
-						? saveSnapshot.first
-						: 0;
-					flash.second = validSavedataStateValue(
-						saveSnapshot.second,
-						0xff
-					)
-						? saveSnapshot.second
-						: 0;
-					flash.command = validFlashCommand(flash, saveSnapshot.command)
-						? saveSnapshot.command
-						: 0;
-					flash.pendingCommand = validFlashCommand(
-						flash,
-						saveSnapshot.pendingCommand
-					)
-						? saveSnapshot.pendingCommand
-						: 0;
-					flash.pageWriteBytesRemaining = validSavedataStateValue(
-						saveSnapshot.pageWriteBytesRemaining,
-						0x80
-					)
-						? saveSnapshot.pageWriteBytesRemaining
-						: 0;
-				} else if (expectedSaveType === "eeprom") {
-					var eeprom = this.save;
-					var realSize = saveSnapshot.realSize;
-					eeprom.realSize =
-						realSize === 0x200 || realSize === 0x2000 ? realSize : 0;
-					eeprom.addressBits = eeprom.realSize
-						? Math.log2(eeprom.realSize / 8)
-						: 0;
-					eeprom.exportSize =
-						saveSnapshot.exportSize === 0x200 ||
-						saveSnapshot.exportSize === 0x2000
-							? saveSnapshot.exportSize
-							: eeprom.realSize || eeprom.buffer.byteLength;
-					eeprom.writeAddress = validSavedataStateValue(
-						saveSnapshot.writeAddress,
-						eeprom.buffer.byteLength * 8
-					)
-						? saveSnapshot.writeAddress
-						: 0;
-					eeprom.readBitsRemaining = validSavedataStateValue(
-						saveSnapshot.readBitsRemaining,
-						68
-					)
-						? saveSnapshot.readBitsRemaining
-						: 0;
-					eeprom.readAddress = validSavedataStateValue(
-						saveSnapshot.readAddress,
-						eeprom.buffer.byteLength * 8
-					)
-						? saveSnapshot.readAddress
-						: 0;
-					eeprom.command = validSavedataStateValue(
-						saveSnapshot.command,
-						eeprom.COMMAND_READ
-					)
-						? saveSnapshot.command
-						: eeprom.COMMAND_NULL;
-					eeprom.commandBitsRemaining = validSavedataStateValue(
-						saveSnapshot.commandBitsRemaining,
-						80
-					)
-						? saveSnapshot.commandBitsRemaining
-						: 0;
-				}
-				this.save.writePending = true;
+			if (!savedataView) {
+				throw new TypeError("Save-state cartridge data is not a byte buffer");
 			}
+			if (savedataView.byteLength !== this.save.buffer.byteLength) {
+				throw new RangeError(
+					"Save-state cartridge data has an unexpected size"
+				);
+			}
+		}
+
+		// Validate cartridge data before replacing any live RAM. A damaged or
+		// mismatched state must not restore CPU/video state while silently keeping
+		// the newer battery save, which can make the two timelines disagree.
+		this.memory[this.REGION_WORKING_RAM].replaceData(frost.ram);
+		this.memory[this.REGION_WORKING_IRAM].replaceData(frost.iram);
+		if (hasSavedataSnapshot) {
+			var savedataBuffer = savedataView.buffer.slice(
+				savedataView.byteOffset,
+				savedataView.byteOffset + savedataView.byteLength
+			);
+			this.save.replaceData(savedataBuffer);
+			restoredSavedataState = true;
+			if (expectedSaveType === "flash") {
+				var flash = this.save;
+				flash.bank =
+					saveSnapshot.bank === 1 && flash.bank1
+						? flash.bank1
+						: flash.bank0;
+				flash.idMode = saveSnapshot.idMode === true;
+				flash.first = validSavedataStateValue(
+					saveSnapshot.first,
+					0xff
+				)
+					? saveSnapshot.first
+					: 0;
+				flash.second = validSavedataStateValue(
+					saveSnapshot.second,
+					0xff
+				)
+					? saveSnapshot.second
+					: 0;
+				flash.command = validFlashCommand(flash, saveSnapshot.command)
+					? saveSnapshot.command
+					: 0;
+				flash.pendingCommand = validFlashCommand(
+					flash,
+					saveSnapshot.pendingCommand
+				)
+					? saveSnapshot.pendingCommand
+					: 0;
+				flash.pageWriteBytesRemaining = validSavedataStateValue(
+					saveSnapshot.pageWriteBytesRemaining,
+					0x80
+				)
+					? saveSnapshot.pageWriteBytesRemaining
+					: 0;
+			} else if (expectedSaveType === "eeprom") {
+				var eeprom = this.save;
+				var realSize = saveSnapshot.realSize;
+				eeprom.realSize =
+					realSize === 0x200 || realSize === 0x2000 ? realSize : 0;
+				eeprom.addressBits = eeprom.realSize
+					? Math.log2(eeprom.realSize / 8)
+					: 0;
+				eeprom.exportSize =
+					saveSnapshot.exportSize === 0x200 ||
+					saveSnapshot.exportSize === 0x2000
+						? saveSnapshot.exportSize
+						: eeprom.realSize || eeprom.buffer.byteLength;
+				eeprom.writeAddress = validSavedataStateValue(
+					saveSnapshot.writeAddress,
+					eeprom.buffer.byteLength * 8
+				)
+					? saveSnapshot.writeAddress
+					: 0;
+				eeprom.readBitsRemaining = validSavedataStateValue(
+					saveSnapshot.readBitsRemaining,
+					68
+				)
+					? saveSnapshot.readBitsRemaining
+					: 0;
+				eeprom.readAddress = validSavedataStateValue(
+					saveSnapshot.readAddress,
+					eeprom.buffer.byteLength * 8
+				)
+					? saveSnapshot.readAddress
+					: 0;
+				eeprom.command = validSavedataStateValue(
+					saveSnapshot.command,
+					eeprom.COMMAND_READ
+				)
+					? saveSnapshot.command
+					: eeprom.COMMAND_NULL;
+				eeprom.commandBitsRemaining = validSavedataStateValue(
+					saveSnapshot.commandBitsRemaining,
+					80
+				)
+					? saveSnapshot.commandBitsRemaining
+					: 0;
+			}
+			this.save.writePending = true;
 		}
 		var cartView = this.memory[this.REGION_CART0];
 		if (this.cart && frost.cartridgeGPIO && cartView) {

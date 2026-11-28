@@ -219,9 +219,11 @@ the CPU. STOP now suspends frame stepping and audio output; the run loop still
 polls host input so a configured keypad interrupt can wake the emulator. The
 wake requires the selected key condition in `KEYCNT` and the keypad bit in
 `IE`; `IME` controls IRQ dispatch, not whether STOP can wake. STOP state is
-included in emulator save states. Both BIOS `SWI 0x03` and `HALTCNT` STOP writes
-enter that state path. This does not add host devices for Game Pak or
-general-purpose serial wake signals.
+included in emulator save states. BIOS `SWI 0x03` and `HALTCNT` STOP writes
+enter that state path. BIOS `SWI 0x27` (CustomHalt) now writes the low byte of
+`r2` through HALTCNT, so its `00h` HALT and `80h` STOP values reuse those same
+paths. This does not add host devices for Game Pak or general-purpose serial
+wake signals.
 
 RCNT general-purpose mode now models its four pin directions, pulled-high
 disconnected inputs, host-driven input levels, and SI falling-edge IRQ. Those
@@ -242,6 +244,7 @@ physical-device trace before treating these calibration endpoints as universal.
 The ranges are based on [GBATEK's tilt sensor measurements](https://fabiensanglard.net/another_world_polygons_GBA/gbatech.html#gba-cart-tilt-sensor).
 
 These behaviors follow the [GBATEK keypad and RCNT register notes](https://mgba-emu.github.io/gbatek/#4000130h--keyinput--key-status-r) and its [HALTCNT low-power notes](https://mgba-emu.github.io/gbatek/#4000301h--haltcnt--byte--undocumented--low-power-mode-control-w).
+CustomHalt is described in [GBATEK's BIOS halt functions](https://mgba-emu.github.io/gbatek/#bios-halt-functions).
 
 ## Cartridge save and peripheral state in save states
 

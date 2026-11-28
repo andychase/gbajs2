@@ -116,7 +116,9 @@ npm start
 ```
 
 Then open <http://127.0.0.1:8080/>. This server uses only Node.js built-ins and
-does not require `npm install`.
+does not require `npm install`. If port 8080 is unavailable, choose another
+port with `PORT=3000 npm start`; `PORT=0 npm start` asks the system for an open
+local port and prints the address to use.
 
 Run the emulator regression suites with Node.js:
 

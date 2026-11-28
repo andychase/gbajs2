@@ -5042,6 +5042,36 @@ test("BIOS Stop SWI enters STOP and honors an already pending wake source", () =
 	assert.deepEqual(awakePauseCalls, []);
 });
 
+test("BIOS CustomHalt SWI writes the low byte of r2 through HALTCNT", () => {
+	const { irq, cpu, io, warnings } = softwareInterruptHarness();
+	io.HALTCNT = 0x301;
+	irq.halted = false;
+	irq.stopped = false;
+	const writes = [];
+	io.store8 = (offset, value) => {
+		writes.push([offset, value]);
+		if (value & 0x80) {
+			irq.stop();
+		} else {
+			irq.halt();
+		}
+	};
+
+	cpu.gprs[2] = 0x12345600;
+	irq.swi(0x27);
+	assert.deepEqual(writes, [[0x301, 0x00]]);
+	assert.equal(irq.halted, true);
+	assert.equal(irq.stopped, false);
+
+	irq.halted = false;
+	cpu.gprs[2] = 0xabcd0080;
+	irq.swi(0x27);
+	assert.deepEqual(writes, [[0x301, 0x00], [0x301, 0x80]]);
+	assert.equal(irq.stopped, true);
+	assert.equal(irq.halted, false);
+	assert.deepEqual(warnings, []);
+});
+
 test("STOP exits the frame step without spinning or retaining a stale frame", () => {
 	const gba = Object.create(GBA.prototype);
 	let steps = 0;

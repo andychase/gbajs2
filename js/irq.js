@@ -1200,6 +1200,11 @@ class GameBoyAdvanceInterruptHandler {
 				// instead of leaving the parameter pointer in r0 as a false success.
 				this.cpu.gprs[0] = 1;
 				break;
+			case 0x27:
+				// CustomHalt writes the low byte of r2 to HALTCNT. Reuse the I/O
+				// path so HALT and STOP share their normal IRQ and audio handling.
+				this.io.store8(this.io.HALTCNT, this.cpu.gprs[2] & 0x00ff);
+				break;
 			case 0x28:
 				// SoundDriverVSyncOff
 				this.soundDriverVSyncOff();
