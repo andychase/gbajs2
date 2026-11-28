@@ -5,6 +5,7 @@ const test = require("node:test");
 const vm = require("node:vm");
 
 const root = path.resolve(__dirname, "..");
+const serializerSource = fs.readFileSync(path.join(root, "js/util.js"), "utf8");
 const source = fs.readFileSync(path.join(root, "js/state-store.js"), "utf8");
 
 function makeIndexedDB() {
@@ -89,6 +90,9 @@ function makeHarness(indexedDB = makeIndexedDB()) {
 	});
 	context.window = context;
 	vm.runInContext(
+		serializerSource +
+		"\nglobalThis.SerializerForTest = Serializer;" +
+		"\nglobalThis.PointerForTest = Pointer;" +
 		source +
 			"\nglobalThis.StateStoreForTest = GameBoyAdvanceStateStore;" +
 			"\nglobalThis.StateSlotsForTest = GameBoyAdvanceStateSlots;",
@@ -97,7 +101,34 @@ function makeHarness(indexedDB = makeIndexedDB()) {
 	return {
 		indexedDB,
 		StateStore: context.StateStoreForTest,
-		StateSlots: context.StateSlotsForTest
+		StateSlots: context.StateSlotsForTest,
+		Serializer: context.SerializerForTest,
+		Pointer: context.PointerForTest
+	};
+}
+
+function makeBinarySerializer(Serializer, Pointer) {
+	return {
+		TYPE: Serializer.TYPE,
+		prefix: Serializer.prefix.bind(Serializer),
+		serialize: Serializer.serialize.bind(Serializer),
+		deserialize(blob, callback) {
+			blob.arrayBuffer().then(
+				(buffer) => {
+					try {
+						callback(
+							Serializer.deserealizeStream(
+								new DataView(buffer),
+								new Pointer()
+							)
+						);
+					} catch (error) {
+						callback(null, error);
+					}
+				},
+				(error) => callback(null, error)
+			);
+		}
 	};
 }
 
@@ -128,13 +159,27 @@ function makeSerializer() {
 	}
 	return {
 		TYPE: "application/octet-stream",
+		prefix(value) {
+			const size = value.size || value.length || value.byteLength || 0;
+			const prefix = Buffer.alloc(4);
+			prefix.writeUInt32LE(size);
+			return new Blob([prefix, value], { type: this.TYPE });
+		},
 		serialize(value) {
 			const id = "state-blob-" + ++nextId;
 			savedBlobs.set(id, clone(value));
 			return new Blob([id], { type: this.TYPE });
 		},
 		deserialize(blob, callback) {
-			blob.text().then((id) => {
+			blob.arrayBuffer().then((buffer) => {
+				let bytes = new Uint8Array(buffer);
+				if (
+					bytes.byteLength >= 4 &&
+					new DataView(buffer).getUint32(0, true) === bytes.byteLength - 4
+				) {
+					bytes = bytes.subarray(4);
+				}
+				const id = new TextDecoder().decode(bytes);
 				if (!savedBlobs.has(id)) {
 					callback(null, new Error("unknown test blob"));
 					return;
@@ -169,6 +214,7 @@ function makeGba(cart) {
 		},
 		defrost(state) {
 			this.counter = state.counter;
+			this.restoredState = state;
 			this.defrostCount++;
 		}
 	};
@@ -303,6 +349,67 @@ test("imported state files validate the game and can restore without browser sto
 	const otherSlots = new StateSlots(otherGba, serializer, new StateStore());
 	await assert.rejects(otherSlots.import(file, 1), /different game/);
 	assert.equal(otherGba.defrostCount, 0);
+});
+
+test("legacy save-state structs restore known arrays and exported blobs keep their length prefix", async () => {
+	const { StateSlots, StateStore } = makeHarness();
+	const store = new StateStore();
+	const serializer = makeSerializer();
+	const sourceGba = makeGba(cart());
+	sourceGba.freeze = () => ({
+		counter: 42,
+		cpu: {
+			gprs: { 0: 7, 1: 9 },
+			bankedRegisters: { 0: { 0: 11 }, 1: { 0: 13 } }
+		},
+		irq: { pendingHLEBIOSCalls: {} }
+	});
+	const sourceSlots = new StateSlots(sourceGba, serializer, store);
+	await sourceSlots.save(1);
+	const exported = await sourceSlots.export(1);
+	const importedGba = makeGba(cart());
+	const importedSlots = new StateSlots(importedGba, serializer, store);
+	await importedSlots.import(exported, 2);
+
+	assert.deepEqual(Array.from(importedGba.restoredState.cpu.gprs), [7, 9]);
+	assert.deepEqual(
+		Array.from(importedGba.restoredState.cpu.bankedRegisters, (registers) =>
+			Array.from(registers)
+		),
+		[[11], [13]]
+	);
+	assert.deepEqual(Array.from(importedGba.restoredState.irq.pendingHLEBIOSCalls), []);
+});
+
+test("binary save-state export/import preserves nested blobs and arrays", async () => {
+	const { StateSlots, StateStore, Serializer, Pointer } = makeHarness();
+	const serializer = makeBinarySerializer(Serializer, Pointer);
+	const store = new StateStore();
+	const sourceGba = makeGba(cart());
+	sourceGba.freeze = () => ({
+		counter: 42,
+		cpu: { gprs: [7, 9], bankedRegisters: [[11], []] },
+		irq: { pendingHLEBIOSCalls: [] },
+		mmu: { ram: serializer.prefix(Uint8Array.of(0xaa, 0x55).buffer) }
+	});
+	const sourceSlots = new StateSlots(sourceGba, serializer, store);
+	const file = await sourceSlots.exportCurrent(1);
+	const targetGba = makeGba(cart());
+	const targetSlots = new StateSlots(targetGba, serializer, store);
+	await targetSlots.import(file, 2);
+
+	assert.deepEqual(Array.from(targetGba.restoredState.cpu.gprs), [7, 9]);
+	assert.deepEqual(
+		Array.from(targetGba.restoredState.cpu.bankedRegisters, (registers) =>
+			Array.from(registers)
+		),
+		[[11], []]
+	);
+	assert.deepEqual(Array.from(targetGba.restoredState.irq.pendingHLEBIOSCalls), []);
+	assert.deepEqual(
+		Array.from(new Uint8Array(targetGba.restoredState.mmu.ram)),
+		[0xaa, 0x55]
+	);
 });
 
 test("a game change during async state loading cannot restore into the new cartridge", async () => {

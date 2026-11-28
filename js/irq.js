@@ -1425,7 +1425,9 @@ class GameBoyAdvanceInterruptHandler {
 		this.dma[dma].dest = address & 0xfffffffe;
 	}
 	dmaSetWordCount(dma, count) {
-		this.dma[dma].count = count ? count : dma == 3 ? 0x10000 : 0x4000;
+		var maximum = dma == 3 ? 0x10000 : 0x4000;
+		count &= dma == 3 ? 0xffff : 0x3fff;
+		this.dma[dma].count = count || maximum;
 	}
 	dmaWriteControl(dma, control) {
 		var currentDma = this.dma[dma];

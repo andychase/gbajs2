@@ -60,6 +60,24 @@ visible scanline calls. Per-scanline timing adds a small amount of profiler
 overhead, so treat that field as diagnostic rather than a hardware-independent
 benchmark.
 
+## Browser combat sample (2026-11-28)
+
+Captured `Castlevania: Circle of the Moon` in Chrome on the current M3 desktop,
+using the Worker renderer. The scene included a wolf encounter and blue
+projectile effects, with brief attack inputs during the capture. The 48.6-second
+sample covered 2,898 frame advances at 59.63 FPS. Main-thread emulation time was
+7.4 ms p50 and 11.8 ms p95 (15.2 ms maximum); Worker drawing was 4.5 ms p50 and
+6.2 ms p95 (17.4 ms maximum), while frame submission was 0.2 ms p95. All 2,898
+posted frames were received, with no skipped frames or render delay. The
+Worker round trip was 6.5 ms p95 (27.1 ms maximum). Heap samples were 47.2 MB
+p50 and 60.5 MB p95 (61.0 MB maximum); the sampler reported no long tasks or GC
+events.
+
+This run does not show a sustained Worker rendering bottleneck, so it does not
+justify prioritizing a renderer rewrite. It describes this desktop/browser
+combination only; repeat the capture on the intended older device before
+generalizing its performance.
+
 ## Repeatable renderer microbenchmark
 
 Run `npm run benchmark:renderer` to compare the packed-pixel backdrop path with
@@ -69,3 +87,24 @@ check changes to that specific output path; it does not measure CPU, game
 workloads, the full PPU compositor, browser canvas upload, or worker scheduling.
 For whole-emulator comparisons, use the opt-in sampler above with the same ROM,
 scene, BIOS, and browser settings.
+
+## Repeatable ROM benchmark
+
+For a repeatable software-renderer workload, run the same legal ROM through
+`npm run benchmark:emulator -- --rom /path/to/game.gba --frames 180`. The
+runner warms up each fresh emulator instance for 60 frames, measures 180 frames,
+and repeats the run five times. It reports p50 and p95 frame time, emulator
+step time, software scanline rendering time, frame-loop overhead, cycles per
+frame, and whether every repeat produced the same final frame and cycle count.
+The report includes the ROM hash and Node.js version so results can be compared
+safely. Emulator step time includes CPU execution and device scheduling; it also
+includes the measured scanline rendering work.
+
+Use `--state-input /path/to/checkpoint` to begin from a repeatable gameplay
+scene, or tune `--warmup-frames`, `--frames`, and `--repeats`. An optional JSON
+input schedule uses frame numbers relative to the start of each run, including
+warm-up frames. The benchmark uses the headless software-renderer path; it does
+not measure browser workers, audio output, host gamepad polling, or presentation
+latency. `emulationStepOutsideSoftwareRendererMs` subtracts measured scanline
+time from the emulator step and is a diagnostic estimate, not an isolated CPU
+instruction timer.

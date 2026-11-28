@@ -247,6 +247,19 @@ const Pointer = context.PointerTest;
 const CPU = context.CPUTest;
 const GBA = context.GBATest;
 
+test("video uses software rendering when Web Workers are unavailable", () => {
+	const originalWarn = context.console.warn;
+	const warnings = [];
+	context.console.warn = (...args) => warnings.push(args);
+	try {
+		const video = new Video();
+		assert.ok(video.renderPath instanceof Renderer);
+		assert.match(warnings[0][0], /Web Worker renderer unavailable/);
+	} finally {
+		context.console.warn = originalWarn;
+	}
+});
+
 test("fullscreen uses the standard API without changing canvas resolution", async () => {
 	let calledOn;
 	const target = {
@@ -1043,7 +1056,7 @@ test("Serializer round-trips nested save-state data through its public API", asy
 	const blob = Serializer.serialize({
 		version: 2,
 		enabled: true,
-		cpu: { cycles: 123456, mode: "ARM" }
+		cpu: { cycles: 123456, mode: "ARM", bankedRegisters: [[1, 2], []] }
 	});
 	const state = Serializer.deserealizeStream(
 		new DataView(await blob.arrayBuffer()),
@@ -1056,6 +1069,10 @@ test("Serializer round-trips nested save-state data through its public API", asy
 	assert.equal(state.enabled, true);
 	assert.equal(state.cpu.cycles, 123456);
 	assert.equal(state.cpu.mode, "ARM");
+	assert.deepEqual(
+		Array.from(state.cpu.bankedRegisters, (registers) => Array.from(registers)),
+		[[1, 2], []]
+	);
 });
 
 test("PNG save-state decoding waits until the image has loaded", async () => {
@@ -2428,6 +2445,37 @@ test("palette byte writes replicate the byte into the addressed halfword", () =>
 	assert.equal(palette.adjustedColors[1][1], palette.adjustColor(0xc3c3));
 });
 
+test("green swap exchanges final green channels in every software scanline path", () => {
+	for (const scenario of [
+		{ blendMode: 0, packed: true },
+		{ blendMode: 0, packed: false },
+		{ blendMode: 1, packed: false }
+	]) {
+		const renderer = new Renderer();
+		renderer.clear({ SIZE_VRAM: 0x18000, SIZE_OAM: 0x400 });
+		renderer.setBacking({ data: new Uint8ClampedArray(240 * 160 * 4) });
+		renderer.writeDisplayControl(0);
+		renderer.writeGreenSwap(1);
+		renderer.blendMode = scenario.blendMode;
+		if (!scenario.packed) {
+			renderer.pixelData32 = null;
+		}
+		renderer.vcount = 0;
+		renderer.scanline.color[0] = 0x001f;
+		renderer.scanline.color[1] = 0x03e0;
+		renderer.scanline.stencil[0] = renderer.WRITTEN_MASK;
+		renderer.scanline.stencil[1] = renderer.WRITTEN_MASK;
+
+		renderer.finishScanline(renderer.scanline);
+
+		const pixels = renderer.pixelData.data;
+		assert.equal(pixels[0], 248);
+		assert.equal(pixels[1], 248);
+		assert.equal(pixels[4], 0);
+		assert.equal(pixels[5], 0);
+	}
+});
+
 test("software RegisterRamReset clears every palette entry", () => {
 	const renderer = Object.create(Renderer.prototype);
 	renderer.palette = new Palette();
@@ -2739,6 +2787,28 @@ test("renderer worker transfers its frame buffer and accepts it back for reuse",
 	assert.doesNotThrow(() => workerContext.self.onmessage({
 		data: { type: "finish", frame: 2, scanlines: [] }
 	}));
+});
+
+test("render proxy and worker pass green swap changes at scanline boundaries", () => {
+	const proxy = Object.create(RenderProxy.prototype);
+	proxy.writeGreenSwap(0xffff);
+	assert.equal(proxy.dirty.GREEN_SWAP, 1);
+	proxy.writeGreenSwap(0);
+	assert.equal(proxy.dirty.GREEN_SWAP, 0);
+
+	const workerContext = vm.createContext({ console, Blob });
+	workerContext.importScripts = () => {};
+	workerContext.self = { postMessage() {} };
+	vm.runInContext(videoSource, workerContext);
+	vm.runInContext(
+		fs.readFileSync(path.join(root, "js/video/worker.js"), "utf8"),
+		workerContext
+	);
+	workerContext.video.drawScanline = () => {};
+	workerContext.self.onmessage({
+		data: { type: "scanline", y: 0, dirty: { GREEN_SWAP: 1 } }
+	});
+	assert.equal(workerContext.video.greenSwap, 1);
 });
 
 test("renderer worker reports render time only while profiling is enabled", () => {
@@ -4115,6 +4185,59 @@ test("ARM test instructions with PC in Rd restore CPSR from SPSR", () => {
 		assert.equal(cpu.gprs[8], 32, opcode.toString(16));
 		assert.equal(cpu.gprs[cpu.PC], 0x08000100, opcode.toString(16));
 	}
+});
+
+test("FIQ banked registers survive FIQ, IRQ, and System mode switches", () => {
+	const cpu = new CPU();
+	cpu.mode = cpu.MODE_SYSTEM;
+	cpu.gprs[8] = 10;
+	cpu.gprs[9] = 11;
+	cpu.gprs[10] = 12;
+	cpu.gprs[11] = 13;
+	cpu.gprs[12] = 14;
+	cpu.gprs[cpu.SP] = 0x130;
+	cpu.gprs[cpu.LR] = 0x140;
+	cpu.spsr = 0x1f;
+	cpu.bankedRegisters = [
+		new Int32Array(7),
+		new Int32Array(7),
+		new Int32Array(2),
+		new Int32Array(2),
+		new Int32Array(2),
+		new Int32Array(2)
+	];
+	cpu.bankedSPSRs = new Int32Array(6);
+
+	cpu.switchMode(cpu.MODE_FIQ);
+	assert.deepEqual(Array.from(cpu.gprs.slice(8, 13)), [0, 0, 0, 0, 0]);
+	cpu.gprs[8] = 20;
+	cpu.gprs[9] = 21;
+	cpu.gprs[10] = 22;
+	cpu.gprs[11] = 23;
+	cpu.gprs[12] = 24;
+	cpu.gprs[cpu.SP] = 0x230;
+	cpu.gprs[cpu.LR] = 0x240;
+	cpu.spsr = cpu.MODE_SYSTEM;
+
+	cpu.switchMode(cpu.MODE_IRQ);
+	assert.deepEqual(Array.from(cpu.gprs.slice(8, 13)), [10, 11, 12, 13, 14]);
+	assert.equal(cpu.gprs[cpu.SP], 0);
+	assert.equal(cpu.gprs[cpu.LR], 0);
+	cpu.gprs[cpu.SP] = 0x330;
+	cpu.gprs[cpu.LR] = 0x340;
+	cpu.spsr = cpu.MODE_SUPERVISOR;
+
+	cpu.switchMode(cpu.MODE_FIQ);
+	assert.deepEqual(Array.from(cpu.gprs.slice(8, 13)), [20, 21, 22, 23, 24]);
+	assert.equal(cpu.gprs[cpu.SP], 0x230);
+	assert.equal(cpu.gprs[cpu.LR], 0x240);
+	assert.equal(cpu.spsr, cpu.MODE_SYSTEM);
+
+	cpu.switchMode(cpu.MODE_SYSTEM);
+	assert.deepEqual(Array.from(cpu.gprs.slice(8, 13)), [10, 11, 12, 13, 14]);
+	assert.equal(cpu.gprs[cpu.SP], 0x130);
+	assert.equal(cpu.gprs[cpu.LR], 0x140);
+	assert.equal(cpu.spsr, 0x1f);
 });
 
 test("ARM word stores of PC include the extra pipeline word", () => {
@@ -6046,6 +6169,25 @@ test("DMA transfers stall the CPU for their bus transfer time", () => {
 	assert.equal(dma.nextIRQ, 113);
 });
 
+test("DMA word counts respect each channel's hardware width", () => {
+	const irq = Object.create(IRQ.prototype);
+	irq.dma = Array.from({ length: 4 }, () => ({ count: 0 }));
+
+	irq.dmaSetWordCount(0, 0xffff);
+	irq.dmaSetWordCount(1, 0x4001);
+	irq.dmaSetWordCount(2, 0x4000);
+	irq.dmaSetWordCount(3, 0xffff);
+	assert.deepEqual(
+		irq.dma.map((dma) => dma.count),
+		[0x3fff, 1, 0x4000, 0xffff]
+	);
+
+	irq.dmaSetWordCount(0, 0);
+	irq.dmaSetWordCount(3, 0);
+	assert.equal(irq.dma[0].count, 0x4000);
+	assert.equal(irq.dma[3].count, 0x10000);
+});
+
 test("decrementing DMA invalidates every instruction cache page it writes", () => {
 	const mmu = new MMU();
 	const ram = new MemoryBlock(0x40000, 9);
@@ -7208,6 +7350,96 @@ test("gamepad input is sampled once before each emulated frame", () => {
 
 	GBA.prototype.advanceFrame.call(gba);
 	assert.deepEqual(events, ["poll", "step"]);
+});
+
+test("WAITCNT preserves PHI controls and clears unused and read-only bits", () => {
+	const io = new IO();
+	const timingWrites = [];
+	io.cpu = {
+		mmu: {
+			adjustTimings(value) {
+				timingWrites.push(value);
+			}
+		}
+	};
+	io.registers = new Uint16Array(0x200);
+
+	io.store16(io.WAITCNT, 0xffff);
+
+	assert.equal(io.loadU16(io.WAITCNT), 0x5fff);
+	assert.deepEqual(timingWrites, [0x5fff]);
+});
+
+test("WAITCNT timing is restored with saved I/O registers", () => {
+	const io = new IO();
+	const timingWrites = [];
+	const renderPath = new Proxy({}, { get: () => () => {} });
+	io.cpu = {
+		mmu: {
+			adjustTimings(value) {
+				timingWrites.push(value);
+			}
+		}
+	};
+	io.video = new Proxy(
+		{ DISPSTAT_MASK: 0xffff, renderPath: renderPath },
+		{ get(target, property) {
+			return property in target ? target[property] : () => {};
+		} }
+	);
+	io.core = { STUB() {} };
+	const savedRegisters = new Uint16Array(0x200);
+	savedRegisters[io.WAITCNT >> 1] = 0xe017;
+
+	io.defrost({ registers: savedRegisters.buffer });
+
+	assert.equal(io.loadU16(io.WAITCNT), 0x4017);
+	assert.deepEqual(timingWrites, [0x4017]);
+});
+
+test("green swap register masks reserved bits and is reapplied after state restore", () => {
+	const io = new IO();
+	const writes = [];
+	io.video = {
+		renderPath: {
+			writeGreenSwap(value) { writes.push(value); }
+		}
+	};
+	io.registers = new Uint16Array(0x200);
+
+	io.store16(io.GREENSWP, 0xffff);
+	assert.equal(io.loadU16(io.GREENSWP), 1);
+	assert.equal(io.registers[io.GREENSWP >> 1], 1);
+	io.store8(io.GREENSWP + 1, 0xff);
+	assert.equal(io.loadU16(io.GREENSWP), 1);
+	io.store16(io.GREENSWP, 0xfffe);
+	assert.equal(io.loadU16(io.GREENSWP), 0);
+	assert.deepEqual(writes, [1, 1, 0]);
+
+	const renderPath = new Proxy({}, { get: () => () => {} });
+	const restoreCalls = [];
+	const savedIO = new IO();
+	savedIO.cpu = { mmu: { adjustTimings() {} } };
+	savedIO.core = { STUB() {} };
+	savedIO.video = new Proxy(
+		{
+			DISPSTAT_MASK: 0xffff,
+			renderPath: new Proxy({}, {
+				get(target, property) {
+					if (property === "writeGreenSwap") {
+						return (value) => restoreCalls.push(value);
+					}
+					return renderPath[property] || (() => {});
+				}
+			})
+		},
+		{ get(target, property) { return property in target ? target[property] : () => {}; } }
+	);
+	const registers = new Uint16Array(0x200);
+	registers[io.GREENSWP >> 1] = 0xffff;
+	savedIO.defrost({ registers: registers.buffer });
+	assert.equal(savedIO.loadU16(savedIO.GREENSWP), 1);
+	assert.deepEqual(restoreCalls, [1]);
 });
 
 test("signed byte reads from I/O return a sign-extended register byte", () => {

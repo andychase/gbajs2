@@ -128,6 +128,10 @@ time, transferred data, and skipped frames; see [the sampling guide](docs/perfor
 For a quick repeatable check of the software renderer's backdrop pixel-write
 path, run `npm run benchmark:renderer`; its report verifies output parity and
 does not stand in for a full-game benchmark.
+For repeatable full-emulator samples with a local ROM, run
+`npm run benchmark:emulator -- --rom /path/to/game.gba --frames 180`; see the
+[performance guide](docs/performance-sampling.md) for warm-up, checkpoint, and
+report details.
 
 ## License
 Original work by Endrift. Repo: (Archived / No longer maintained) https://github.com/endrift/gbajs

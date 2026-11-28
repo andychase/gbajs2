@@ -48,6 +48,7 @@ class Serializer {
 	static TAG_STRUCT = 3;
 	static TAG_BLOB = 4;
 	static TAG_BOOLEAN = 5;
+	static TAG_ARRAY = 6;
 	static TYPE = "application/octet-stream";
 
 	static pack(value) {
@@ -80,31 +81,36 @@ class Serializer {
 				var tag;
 				var head = Serializer.prefix(i);
 				var body;
-				switch (typeof stream[i]) {
-					case "number":
-						tag = Serializer.TAG_INT;
-						body = Serializer.pack(stream[i]);
-						break;
-					case "string":
-						tag = Serializer.TAG_STRING;
-						body = Serializer.prefix(stream[i]);
-						break;
-					case "object":
-						if (stream[i].type == Serializer.TYPE) {
-							tag = Serializer.TAG_BLOB;
-							body = stream[i];
-						} else {
-							tag = Serializer.TAG_STRUCT;
-							body = Serializer.serialize(stream[i]);
-						}
-						break;
-					case "boolean":
-						tag = Serializer.TAG_BOOLEAN;
-						body = Serializer.pack8(stream[i]);
-						break;
-					default:
-						console.log(stream[i]);
-						break;
+				if (Array.isArray(stream[i])) {
+					tag = Serializer.TAG_ARRAY;
+					body = Serializer.serialize(stream[i]);
+				} else {
+					switch (typeof stream[i]) {
+						case "number":
+							tag = Serializer.TAG_INT;
+							body = Serializer.pack(stream[i]);
+							break;
+						case "string":
+							tag = Serializer.TAG_STRING;
+							body = Serializer.prefix(stream[i]);
+							break;
+						case "object":
+							if (stream[i].type == Serializer.TYPE) {
+								tag = Serializer.TAG_BLOB;
+								body = stream[i];
+							} else {
+								tag = Serializer.TAG_STRUCT;
+								body = Serializer.serialize(stream[i]);
+							}
+							break;
+						case "boolean":
+							tag = Serializer.TAG_BOOLEAN;
+							body = Serializer.pack8(stream[i]);
+							break;
+						default:
+							console.log(stream[i]);
+							break;
+					}
 				}
 				size +=
 					1 +
@@ -140,9 +146,9 @@ class Serializer {
 		reader.readAsArrayBuffer(blob);
 	}
 
-	static deserealizeStream(view, pointer) {
+	static deserealizeStream(view, pointer, isArray) {
 		pointer.push();
-		var object = {};
+		var object = isArray ? [] : {};
 		var remaining = view.getUint32(pointer.advance(4), true);
 		while (pointer.mark() < remaining) {
 			var tag = view.getUint8(pointer.advance(1));
@@ -157,6 +163,9 @@ class Serializer {
 					break;
 				case Serializer.TAG_STRUCT:
 					body = Serializer.deserealizeStream(view, pointer);
+					break;
+				case Serializer.TAG_ARRAY:
+					body = Serializer.deserealizeStream(view, pointer, true);
 					break;
 				case Serializer.TAG_BLOB:
 					var size = view.getUint32(pointer.advance(4), true);

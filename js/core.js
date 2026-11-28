@@ -470,7 +470,6 @@ class ARMCore {
 			var newBank = this.selectBank(newMode);
 			var oldBank = this.selectBank(this.mode);
 			if (newBank != oldBank) {
-				// TODO: support FIQ
 				if (newMode == this.MODE_FIQ || this.mode == this.MODE_FIQ) {
 					var oldFiqBank = (oldBank == this.BANK_FIQ) + 0;
 					var newFiqBank = (newBank == this.BANK_FIQ) + 0;

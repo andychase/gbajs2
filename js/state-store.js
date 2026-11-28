@@ -7,6 +7,51 @@
 	var STATE_FORMAT = "gbajs2-state-slot";
 	var STATE_FORMAT_VERSION = 1;
 	var romIdentityCache = new WeakMap();
+	var LEGACY_ARRAY_PATHS = {
+		"cpu.gprs": true,
+		"cpu.bankedRegisters": true,
+		"cpu.bankedSPSRs": true,
+		"irq.dma": true,
+		"irq.timers": true,
+		"irq.pendingHLEBIOSCalls": true,
+		"sio.multiplayer.states": true,
+		"audio.fifoA": true,
+		"audio.fifoB": true,
+		"audio.fifoAInternal": true,
+		"audio.fifoBInternal": true,
+		"audio.fifoAWriteBuffer": true,
+		"audio.fifoBWriteBuffer": true
+	};
+
+	function normalizeLegacyStateArrays(value, path) {
+		if (!value || typeof value !== "object") {
+			return value;
+		}
+		if (
+			!Array.isArray(value) &&
+			(LEGACY_ARRAY_PATHS[path] || /^cpu\.bankedRegisters\.\d+$/.test(path))
+		) {
+			var keys = Object.keys(value).filter(function (key) {
+				return /^(0|[1-9]\d*)$/.test(key);
+			});
+			var legacyArray = [];
+			for (var i = 0; i < keys.length; ++i) {
+				var index = Number(keys[i]);
+				legacyArray[index] = normalizeLegacyStateArrays(
+					value[keys[i]],
+					path + "." + index
+				);
+			}
+			return legacyArray;
+		}
+		Object.keys(value).forEach(function (key) {
+			value[key] = normalizeLegacyStateArrays(
+				value[key],
+				path ? path + "." + key : key
+			);
+		});
+		return value;
+	}
 
 	function makeError(message) {
 		return new Error(message);
@@ -319,7 +364,10 @@
 					throw makeError("The loaded game changed before the state could be restored");
 				}
 				return deserialize(self.serializer, record.stateBlob).then(function (state) {
-					return { record: record, state: state };
+					return {
+						record: record,
+						state: normalizeLegacyStateArrays(state, "")
+					};
 				});
 			})
 			.then(function (loaded) {
@@ -365,9 +413,7 @@
 			if (!record) {
 				throw makeError("This save-state slot is empty");
 			}
-			var nestedState = new Blob([record.stateBlob], {
-				type: self.serializer.TYPE
-			});
+			var nestedState = self.serializer.prefix(record.stateBlob);
 			return self.serializer.serialize({
 				format: STATE_FORMAT,
 				version: STATE_FORMAT_VERSION,
@@ -402,9 +448,7 @@
 		}
 		var serializer = this.serializer;
 		return identifyRom(cart).then(function (gameId) {
-			var nestedState = new Blob([stateBlob], {
-				type: serializer.TYPE
-			});
+			var nestedState = serializer.prefix(stateBlob);
 			return serializer.serialize({
 				format: STATE_FORMAT,
 				version: STATE_FORMAT_VERSION,
@@ -444,7 +488,7 @@
 					return deserialize(self.serializer, stateBlob).then(function (state) {
 						return {
 							gameId: gameId,
-							state: state,
+							state: normalizeLegacyStateArrays(state, ""),
 							romTitle: cart.title || payload.romTitle || "GBA 游戏",
 							savedAt: Date.now()
 						};

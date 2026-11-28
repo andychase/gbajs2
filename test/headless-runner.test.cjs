@@ -13,6 +13,10 @@ const {
 	runHeadlessRom,
 	validateCheckpoint
 } = require("../scripts/headless-runner.js");
+const {
+	parseArguments: parseBenchmarkArguments,
+	runBenchmark: runEmulatorBenchmark
+} = require("../scripts/emulator-benchmark.js");
 
 function makeDiagnosticRom() {
 	const rom = Buffer.alloc(0x200);
@@ -198,6 +202,44 @@ test("headless runner executes ARM code and captures mode-3 VRAM colors", () => 
 	assert.equal(first.cycles, second.cycles);
 });
 
+test("emulator benchmark reports repeatable emulation and software-renderer samples", () => {
+	const options = parseBenchmarkArguments([
+		"--rom", "diagnostic.gba",
+		"--frames", "3",
+		"--warmup-frames", "2",
+		"--repeats", "2"
+	]);
+	assert.equal(options.frames, 3);
+	assert.equal(options.warmupFrames, 2);
+	assert.equal(options.repeats, 2);
+	assert.throws(
+		() => parseBenchmarkArguments([
+			"--rom", "diagnostic.gba",
+			"--frames", "3",
+			"--warmup-frames", "1",
+			"--warmup-frames", "2"
+		]),
+		/Option supplied more than once/
+	);
+
+	const report = runEmulatorBenchmark({
+		rom: makeDiagnosticRom(),
+		frames: options.frames,
+		warmupFrames: options.warmupFrames,
+		repeats: options.repeats
+	});
+	assert.equal(report.renderPath, "software");
+	assert.equal(report.framebufferConsistent, true);
+	assert.equal(report.cpuCyclesConsistent, true);
+	assert.equal(report.samples.emulationFrameMs.count, 6);
+	assert.equal(report.samples.emulationStepMs.count, 6);
+	assert.equal(report.samples.softwareRenderMs.count, 6);
+	assert.equal(report.samples.frameOverheadMs.count, 6);
+	assert.equal(report.samples.cyclesPerFrame.count, 6);
+	assert.ok(report.samples.emulationFrameMs.p50 >= 0);
+	assert.ok(report.samples.softwareRenderMs.p50 >= 0);
+});
+
 test("headless input schedules validate frames and map pressed buttons active-low", () => {
 	const schedule = makeInputSchedule(
 		[
@@ -363,4 +405,30 @@ test("headless runner CLI loads and exports raw SRAM files", (t) => {
 	assert.equal(savedata.length, 0x8000);
 	assert.equal(savedata[0], 0xa7);
 	assert.equal(savedata[1], 0xa7);
+});
+
+test("emulator benchmark CLI runs a ROM and emits a structured report", (t) => {
+	const directory = fs.mkdtempSync(path.join(os.tmpdir(), "gbajs2-benchmark-"));
+	t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+	const romPath = path.join(directory, "diagnostic.gba");
+	fs.writeFileSync(romPath, makeDiagnosticRom());
+	const result = spawnSync(
+		process.execPath,
+		[
+			path.resolve(__dirname, "../scripts/emulator-benchmark.js"),
+			"--rom", romPath,
+			"--frames", "1",
+			"--warmup-frames", "0",
+			"--repeats", "1"
+		],
+		{ encoding: "utf8" }
+	);
+
+	assert.equal(result.status, 0, result.stderr);
+	const report = JSON.parse(result.stdout);
+	assert.equal(report.benchmark, "gbajs2-headless-emulator-frame");
+	assert.equal(report.measuredFramesPerRepeat, 1);
+	assert.equal(report.repeats, 1);
+	assert.equal(report.samples.emulationFrameMs.count, 1);
+	assert.equal(report.framebufferConsistent, true);
 });

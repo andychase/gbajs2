@@ -25,6 +25,9 @@ function receiveDirty(dirty) {
 		case 'DISPCNT':
 			video.writeDisplayControl(dirty[type]);
 			break;
+		case 'GREEN_SWAP':
+			video.writeGreenSwap(dirty[type]);
+			break;
 		case 'BGCNT':
 			for (var i in dirty[type]) {
 				if (typeof(dirty[type][i]) === 'number') {

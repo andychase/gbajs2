@@ -2,8 +2,12 @@ class GameBoyAdvanceVideo {
 	constructor() {
 		try {
 			this.renderPath = new GameBoyAdvanceRenderProxy();
-		} catch(err) {
-			console.log("Service worker renderer couldn't load. Save states (not save files) may be glitchy")
+		} catch {
+			if (typeof console !== "undefined" && typeof console.warn === "function") {
+				console.warn(
+					"Web Worker renderer unavailable; using software rendering."
+				);
+			}
 			this.renderPath = new GameBoyAdvanceSoftwareRenderer();
 		}
 		if (this.renderPath.worker) {
@@ -70,6 +74,7 @@ class GameBoyAdvanceVideo {
 			if (registers) {
 				var register = (address) => registers[address >> 1] || 0;
 				renderer.writeDisplayControl(register(io.DISPCNT));
+				renderer.writeGreenSwap(register(io.GREENSWP));
 				for (var bg = 0; bg < 4; ++bg) {
 					renderer.writeBackgroundControl(
 						bg,

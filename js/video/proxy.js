@@ -292,6 +292,10 @@ class GameBoyAdvanceRenderProxy {
 		this.dirty = this.dirty || {};
 		this.dirty.DISPCNT = value;
 	}
+	writeGreenSwap(value) {
+		this.dirty = this.dirty || {};
+		this.dirty.GREEN_SWAP = value & 0x0001;
+	}
 	writeBackgroundControl(bg, value) {
 		this.dirty = this.dirty || {};
 		this.dirty.BGCNT = this.dirty.BGCNT || [];

@@ -5,12 +5,20 @@ const test = require("node:test");
 const vm = require("node:vm");
 
 const root = path.resolve(__dirname, "..");
+const mainHtml = fs.readFileSync(path.join(root, "index.html"), "utf8");
 const debuggerHtml = fs.readFileSync(path.join(root, "debugger.html"), "utf8");
 const consoleSource = fs.readFileSync(
 	path.join(root, "resources/console.js"),
 	"utf8"
 );
 const inlineScript = debuggerHtml.match(/<script>\s*([\s\S]*?)<\/script>/)[1];
+
+test("game panel exposes the debugger and explains popup failures", () => {
+	assert.match(mainHtml, /id="openDebug"[^>]*>调试器<\/button>/);
+	assert.match(mainHtml, /id="debugger-status"[^>]*role="status"/);
+	assert.match(mainHtml, /if \(debug && debug\.closed\)/);
+	assert.match(mainHtml, /浏览器拦截了调试器窗口/);
+});
 
 function makeDebuggerWindow(parent) {
 	const connectionStatus = { textContent: "" };

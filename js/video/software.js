@@ -911,6 +911,7 @@ class GameBoyAdvanceSoftwareRenderer {
 		this.hblankIntervalFree = 0;
 		this.objCharacterMapping = 0;
 		this.forcedBlank = 1;
+		this.greenSwap = 0;
 		this.win0 = 0;
 		this.win1 = 0;
 		this.objwin = 0;
@@ -1288,6 +1289,9 @@ class GameBoyAdvanceSoftwareRenderer {
 		}
 
 		this.resetLayers();
+	}
+	writeGreenSwap(value) {
+		this.greenSwap = value & 0x0001;
 	}
 	writeBackgroundControl(bg, value) {
 		var bgData = this.bg[bg];
@@ -2363,6 +2367,7 @@ class GameBoyAdvanceSoftwareRenderer {
 						((color & 0x03e0) << 6) |
 						((color & 0x7c00) << 9);
 				}
+				this.applyGreenSwap();
 				return;
 			}
 			var data = this.pixelData.data;
@@ -2375,6 +2380,7 @@ class GameBoyAdvanceSoftwareRenderer {
 				data[xx++] = (color & 0x7c00) >> 7;
 				++xx;
 			}
+			this.applyGreenSwap();
 			return;
 		}
 		var isTarget2 = this.target2[this.LAYER_BACKDROP];
@@ -2417,6 +2423,21 @@ class GameBoyAdvanceSoftwareRenderer {
 			this.pixelData.data[xx++] = this.sharedColor[1];
 			this.pixelData.data[xx++] = this.sharedColor[2];
 			xx++;
+		}
+		this.applyGreenSwap();
+	}
+	applyGreenSwap() {
+		if (!this.greenSwap || !this.pixelData || !this.pixelData.data) {
+			return;
+		}
+		var data = this.pixelData.data;
+		var rowOffset = this.vcount * this.HORIZONTAL_PIXELS * 4;
+		for (var x = 0; x < this.HORIZONTAL_PIXELS; x += 2) {
+			var firstGreen = rowOffset + (x << 2) + 1;
+			var secondGreen = firstGreen + 4;
+			var green = data[firstGreen];
+			data[firstGreen] = data[secondGreen];
+			data[secondGreen] = green;
 		}
 	}
 	startDraw() {

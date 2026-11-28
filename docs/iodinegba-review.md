@@ -118,11 +118,17 @@ References: [IodineGBA serial register model](https://github.com/taisel/IodineGB
 - Borrow architectural ideas rather than code. IodineGBA is MIT-licensed; any
   future source reuse must preserve its copyright and license notice.
 
-## Follow-up order
+## Remaining follow-up
 
-1. Add a reproducible browser benchmark for CPU frame time and renderer frame
-   time, with worker and software paths reported separately.
-2. Use that result to decide whether more worker-side CPU work is worth the
-   isolation, serialization, and save-state costs.
-3. Consider configurable emulator shortcuts after the core save and controller
-   workflows have been exercised with real users.
+1. Run the browser sampler on the same saved scene in the worker and software
+   paths, then repeat in the browsers and on the lower-powered devices the
+   project intends to support. The headless benchmark already measures the
+   software path; it does not replace this browser check.
+2. Expand the accuracy matrix with legally obtained games that exercise RTC,
+   audio, sensors, and long-term battery saves. Keep test-ROM agreement,
+   emulator agreement, and hardware checks labeled separately.
+3. Consider configurable emulator shortcuts after the gamepad, save, and
+   debugger workflows have been exercised with real users.
+4. Evaluate shared-memory rendering only if browser measurements show that
+   worker message transfer is a meaningful bottleneck. Preserve capability
+   detection and the software fallback either way.

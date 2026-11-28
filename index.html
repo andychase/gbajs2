@@ -66,6 +66,8 @@
 			} catch (exception) {
 				gba = null;
 			}
+			// The separate debugger window connects through window.opener.gba.
+			window.gba = gba;
 
 			function keyboardMappingLabel(keycode) {
 				const labels = {
@@ -1138,6 +1140,15 @@
 			}
 
 			function enableDebug() {
+				function setDebuggerStatus(message) {
+					let status = document.getElementById('debugger-status');
+					if (!status) {
+						return;
+					}
+					status.textContent = message;
+					status.hidden = !message;
+				}
+
 				function debugTargetOrigin() {
 					return window.location.origin === 'null'
 						? '*'
@@ -1164,10 +1175,12 @@
 							}
 							break;
 						case 'connected':
+							setDebuggerStatus('调试器已连接。');
 							break;
 						case 'disconnect':
 							if (message.source === debug) {
 								debug = null;
+								setDebuggerStatus('调试器已关闭；需要时可再次打开。');
 							}
 					}
 				};
@@ -1176,11 +1189,21 @@
 						debug.postMessage('disconnect', debugTargetOrigin());
 					}
 				};
+				if (debug && debug.closed) {
+					debug = null;
+				}
 				if (!debug || !debug.postMessage) {
 					debug = window.open('debugger.html', 'debug');
+					if (!debug) {
+						setDebuggerStatus('浏览器拦截了调试器窗口，请允许此页面打开弹窗后重试。');
+						return false;
+					}
+					setDebuggerStatus('正在连接调试器…');
 				} else {
 					debug.postMessage('connect', debugTargetOrigin());
+					setDebuggerStatus('正在连接调试器…');
 				}
+				return true;
 			}
 
 			function reportFullscreenStatus(message) {
@@ -1352,6 +1375,7 @@
 							<button type="button" onclick="fullScreen()">全屏</button>
 							<button id="openDebug" type="button" onclick="enableDebug()">调试器</button>
 							</div>
+							<p id="debugger-status" class="status-message" role="status" aria-live="polite" hidden></p>
 							<div class="play-options">
 								<label id="pixelated" class="option-toggle">
 									<input type="checkbox" onchange="setPixelated(this.checked)" />

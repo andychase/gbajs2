@@ -171,6 +171,13 @@ class GameBoyAdvanceIO {
 		// FIFO reset command bits are not persistent hardware state. Older
 		// save states may contain them because earlier writes kept them set.
 		this.registers[this.SOUNDCNT_HI >> 1] &= 0x770f;
+		// WAITCNT controls MMU timing and is not restored by the register
+		// array alone. Clear unused/type bits and reapply its writable fields.
+		var waitcnt = this.registers[this.WAITCNT >> 1] & 0x5fff;
+		this.registers[this.WAITCNT >> 1] = waitcnt;
+		if (this.cpu && this.cpu.mmu && this.cpu.mmu.adjustTimings) {
+			this.cpu.mmu.adjustTimings(waitcnt);
+		}
 		// Video registers don't serialize themselves
 		for (var i = 0; i <= this.BLDY; i += 2) {
 			this.store16(i, this.registers[i >> 1]);
@@ -239,6 +246,8 @@ class GameBoyAdvanceIO {
 			case this.POSTFLG:
 				// Handled transparently by the written registers
 				break;
+			case this.GREENSWP:
+				return this.registers[offset >> 1] & 0x0001;
 
 			// Video
 			case this.DISPSTAT:
@@ -434,6 +443,8 @@ class GameBoyAdvanceIO {
 			return;
 		}
 		switch (offset) {
+			case this.GREENSWP:
+			case this.GREENSWP | 1:
 			case this.WININ:
 				this.value & 0x3f;
 				break;
@@ -546,6 +557,10 @@ class GameBoyAdvanceIO {
 			// Video
 			case this.DISPCNT:
 				this.video.renderPath.writeDisplayControl(value);
+				break;
+			case this.GREENSWP:
+				value &= 0x0001;
+				this.video.renderPath.writeGreenSwap(value);
 				break;
 			case this.DISPSTAT:
 				value &= this.video.DISPSTAT_MASK;
@@ -940,7 +955,9 @@ class GameBoyAdvanceIO {
 				this.cpu.irq.dismissIRQs(value);
 				return;
 			case this.WAITCNT:
-				value &= 0xdfff;
+				// Bit 13 is unused and bit 15 is the read-only cartridge type flag.
+				// Keep PHI output and prefetch controls writable.
+				value &= 0x5fff;
 				this.cpu.mmu.adjustTimings(value);
 				break;
 			case this.IME:

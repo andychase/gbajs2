@@ -6,6 +6,7 @@ const path = require("node:path");
 const vm = require("node:vm");
 const crypto = require("node:crypto");
 const v8 = require("node:v8");
+const { performance } = require("node:perf_hooks");
 
 const PROJECT_ROOT = path.resolve(__dirname, "..");
 const WIDTH = 240;
@@ -326,7 +327,17 @@ function runHeadlessRom(options) {
 	if (!options || !Number.isSafeInteger(options.frames) || options.frames < 1) {
 		throw new TypeError("A positive frame count is required");
 	}
-	if (options.frames > 1000000) {
+	const profile = options.profile === true;
+	const warmupFrames = profile
+		? options.warmupFrames === undefined
+			? 0
+			: options.warmupFrames
+		: 0;
+	if (!Number.isSafeInteger(warmupFrames) || warmupFrames < 0) {
+		throw new TypeError("Warm-up frame count must be a non-negative integer");
+	}
+	const totalFrames = options.frames + warmupFrames;
+	if (totalFrames > 1000000) {
 		throw new RangeError("Frame count exceeds the 1,000,000 frame safety limit");
 	}
 	const rom = toArrayBuffer(options.rom, "ROM");
@@ -334,12 +345,27 @@ function runHeadlessRom(options) {
 	const { context, canvas, gamepad } = makeHeadlessContext();
 	const GameBoyAdvance = vm.runInContext("GameBoyAdvance", context);
 	const gba = new GameBoyAdvance();
+	const profileData = profile
+		? {
+			emulationFrameMs: [],
+			emulationStepMs: [],
+			softwareRenderMs: [],
+			frameOverheadMs: [],
+			cyclesPerFrame: [],
+			renderedScanlinesPerFrame: []
+		}
+		: null;
+	let softwareRenderMs = 0;
+	let emulationStepMs = 0;
+	let renderedScanlines = 0;
+	let restoreScanline = null;
+	let restoreStep = null;
 	const defaultBios = vm.runInContext("biosBin", context);
 	const bios = options.bios ? toArrayBuffer(options.bios, "BIOS") : defaultBios;
 	const { inputSchedule = new Map() } = options;
 	const schedule = inputSchedule instanceof Map
 		? inputSchedule
-		: makeInputSchedule(inputSchedule, options.frames);
+		: makeInputSchedule(inputSchedule, totalFrames);
 
 	try {
 		gba.setCanvas(canvas);
@@ -357,12 +383,80 @@ function runHeadlessRom(options) {
 			gba.defrost(options.state);
 			restoreRendererState(gba.video.renderPath, options.rendererState);
 		}
-		for (let frame = 0; frame < options.frames; ++frame) {
+		if (profile) {
+			const originalStep = gba.step;
+			const originalStepDescriptor = Object.getOwnPropertyDescriptor(gba, "step");
+			gba.step = function () {
+				const start = performance.now();
+				try {
+					return originalStep.apply(this, arguments);
+				} finally {
+					emulationStepMs += performance.now() - start;
+				}
+			};
+			restoreStep = function () {
+				if (originalStepDescriptor) {
+					Object.defineProperty(gba, "step", originalStepDescriptor);
+				} else {
+					delete gba.step;
+				}
+			};
+			const renderPath = gba.video.renderPath;
+			if (!renderPath || typeof renderPath.drawScanline !== "function") {
+				throw new Error("The software renderer cannot be profiled");
+			}
+			const originalDrawScanline = renderPath.drawScanline;
+			const originalDrawScanlineDescriptor = Object.getOwnPropertyDescriptor(
+				renderPath,
+				"drawScanline"
+			);
+			renderPath.drawScanline = function () {
+				const start = performance.now();
+				try {
+					return originalDrawScanline.apply(this, arguments);
+				} finally {
+					softwareRenderMs += performance.now() - start;
+					++renderedScanlines;
+				}
+			};
+			restoreScanline = function () {
+				if (originalDrawScanlineDescriptor) {
+					Object.defineProperty(
+						renderPath,
+						"drawScanline",
+						originalDrawScanlineDescriptor
+					);
+				} else {
+					delete renderPath.drawScanline;
+				}
+			};
+		}
+		for (let frame = 0; frame < totalFrames; ++frame) {
 			if (schedule.has(frame)) {
 				setStandardPadButtons(gamepad, schedule.get(frame));
 				gba.keypad.pollGamepads();
 			}
+			const frameStartCycles = gba.cpu.cycles;
+			const frameStartRenderMs = softwareRenderMs;
+			const frameStartStepMs = emulationStepMs;
+			const frameStartScanlines = renderedScanlines;
+			const frameStartMs = profile ? performance.now() : 0;
 			gba.advanceFrame();
+			if (profile && frame >= warmupFrames) {
+				const frameMs = performance.now() - frameStartMs;
+				const stepMs = emulationStepMs - frameStartStepMs;
+				const renderMs = softwareRenderMs - frameStartRenderMs;
+				profileData.emulationFrameMs.push(frameMs);
+				profileData.emulationStepMs.push(stepMs);
+				profileData.softwareRenderMs.push(
+					renderMs
+				);
+				profileData.frameOverheadMs.push(Math.max(0, frameMs - stepMs));
+				profileData.cyclesPerFrame.push(gba.cpu.cycles - frameStartCycles);
+				profileData.renderedScanlinesPerFrame.push(
+					renderedScanlines - frameStartScanlines
+				);
+			}
 		}
 		const saveView = gba.getSavedataView();
 		const result = {
@@ -380,6 +474,18 @@ function runHeadlessRom(options) {
 			cycles: gba.cpu.cycles,
 			renderPath: "software"
 		};
+		if (profileData) {
+			result.profile = {
+				warmupFrames: warmupFrames,
+				measuredFrames: options.frames,
+				emulationFrameMs: profileData.emulationFrameMs,
+				emulationStepMs: profileData.emulationStepMs,
+				softwareRenderMs: profileData.softwareRenderMs,
+				frameOverheadMs: profileData.frameOverheadMs,
+				cyclesPerFrame: profileData.cyclesPerFrame,
+				renderedScanlinesPerFrame: profileData.renderedScanlinesPerFrame
+			};
+		}
 		if (options.includeCheckpoint) {
 			result.checkpoint = {
 				format: CHECKPOINT_FORMAT,
@@ -392,6 +498,12 @@ function runHeadlessRom(options) {
 		}
 		return result;
 	} finally {
+		if (restoreScanline) {
+			restoreScanline();
+		}
+		if (restoreStep) {
+			restoreStep();
+		}
 		gba.pause();
 	}
 }
