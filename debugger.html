@@ -47,7 +47,9 @@ window.onmessage = function(message) {
 		break;
 	case 'disconnect':
 		if (gba && gbaCon) {
+			gbaCon.stopDebuggerLoop();
 			gba.doStep = gba.waitFrame;
+			gbaCon.restoreLogger();
 		}
 		if (gba) {
 			gba.DEBUG('Emulator disconnected');
@@ -70,10 +72,15 @@ function setLogLevel(level, enabled) {
 };
 
 function initialize(gba) {
+	if (window.gba && gbaCon) {
+		gbaCon.stopDebuggerLoop();
+		window.gba.doStep = window.gba.waitFrame;
+		gbaCon.restoreLogger();
+	}
 	window.gba = gba;
 	window.master = master;
-	gba.logLevel = gba.LOG_ERROR | gba.LOG_WARN | gba.LOG_DEBUG;
 	gbaCon = new Console(gba);
+	gba.logLevel = gba.LOG_ERROR | gba.LOG_WARN | gba.LOG_DEBUG;
 	setConnectionStatus('已连接 · ' + (gba.rom && gba.rom.title ? gba.rom.title : 'GBA 游戏'));
 	gba.DEBUG('Debugger initialized');
 }
@@ -107,7 +114,11 @@ function loadSavestate(state) {
 				return;
 			}
 			try {
-				gba.defrost(result);
+				if (typeof gba.restoreState === 'function') {
+					gba.restoreState(result);
+				} else {
+					gba.defrost(result);
+				}
 				gba.DEBUG('Loaded state');
 			} catch (exception) {
 				gba.ERROR('Failed to load savestate', exception);
@@ -236,8 +247,10 @@ window.onunload = function() {
 		urlApi.revokeObjectURL(reportLink.dataset.objectUrl);
 		delete reportLink.dataset.objectUrl;
 	}
-	if (gba) {
+	if (gba && gbaCon) {
+		gbaCon.stopDebuggerLoop();
 		gba.doStep = gba.waitFrame;
+		gbaCon.restoreLogger();
 	}
 	if (master && master.postMessage) {
 		var targetOrigin = window.location.origin === 'null' ? '*' : window.location.origin;
@@ -262,6 +275,7 @@ window.onunload = function() {
 			<label><input type="checkbox" onclick="setLogLevel(gba.LOG_INFO, this.checked)">信息</label>
 			<label><input type="checkbox" checked onclick="setLogLevel(gba.LOG_DEBUG, this.checked)">调试</label>
 		</div>
+		<p id="consoleRetention">最多保留最近 1000 条日志，较早的日志会自动移除。</p>
 		<ul id="console"></ul>
 		<img id="saveState">
 	</section>
@@ -273,6 +287,32 @@ window.onunload = function() {
 				<option value="paletteView">调色板</option>
 				<option value="tileView">图块</option>
 			</select>
+			<div id="tileViewControls" class="tile-view-controls" hidden>
+				<label for="tileSource">VRAM 区域
+					<select id="tileSource" onchange="gbaCon.tileView.setSource(this.value)">
+						<option value="bg">背景图块</option>
+						<option value="obj">精灵图块</option>
+					</select>
+				</label>
+				<label for="tileColorDepth">图块格式
+					<select id="tileColorDepth" onchange="gbaCon.tileView.setColorDepth(this.value); document.getElementById('tilePalette').disabled = this.value === '8'">
+						<option value="4">4bpp（16 色）</option>
+						<option value="8">8bpp（256 色）</option>
+					</select>
+				</label>
+				<label for="tilePalette">4bpp 调色板
+					<select id="tilePalette" onchange="gbaCon.tileView.setPalette(this.value)">
+						<option value="0">0</option><option value="1">1</option>
+						<option value="2">2</option><option value="3">3</option>
+						<option value="4">4</option><option value="5">5</option>
+						<option value="6">6</option><option value="7">7</option>
+						<option value="8">8</option><option value="9">9</option>
+						<option value="10">10</option><option value="11">11</option>
+						<option value="12">12</option><option value="13">13</option>
+						<option value="14">14</option><option value="15">15</option>
+					</select>
+				</label>
+			</div>
 			<div id="debugViewer"></div>
 		</section>
 		<section id="controls" class="panel">

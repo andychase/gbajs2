@@ -25,6 +25,8 @@ class GameBoyAdvanceKeypad {
 		this.GAMEPAD_AXIS_X = 0;
 		this.GAMEPAD_AXIS_Y = 1;
 		this.GAMEPAD_AXIS_THRESHOLD = 0.5;
+		// Leave room for non-standard pads while bounding per-frame capture work.
+		this.GAMEPAD_MAX_MAPPABLE_AXES = 16;
 
 		this.A = 0;
 		this.B = 1;
@@ -211,7 +213,7 @@ class GameBoyAdvanceKeypad {
 				isFinite(mapping.index) &&
 				Math.floor(mapping.index) === mapping.index &&
 				mapping.index >= 0 &&
-				mapping.index < 4 &&
+				mapping.index < this.GAMEPAD_MAX_MAPPABLE_AXES &&
 				(mapping.direction === -1 || mapping.direction === 1)
 			);
 		}
@@ -646,7 +648,11 @@ class GameBoyAdvanceKeypad {
 		for (var i = 0; i < buttons.length; ++i) {
 			snapshot.buttons[i] = this.isButtonPressed(buttons[i]);
 		}
-		for (var j = 0; j < axes.length; ++j) {
+		for (
+			var j = 0;
+			j < axes.length && j < this.GAMEPAD_MAX_MAPPABLE_AXES;
+			++j
+		) {
 			snapshot.axes[j] =
 				typeof axes[j] === "number" && isFinite(axes[j]) ? axes[j] : 0;
 		}
@@ -696,7 +702,8 @@ class GameBoyAdvanceKeypad {
 				}
 				for (
 					var axisIndex = 0;
-					axisIndex < snapshot.axes.length && axisIndex < 4;
+					axisIndex < snapshot.axes.length &&
+					axisIndex < this.GAMEPAD_MAX_MAPPABLE_AXES;
 					++axisIndex
 				) {
 					var axis = snapshot.axes[axisIndex];

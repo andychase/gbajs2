@@ -210,6 +210,14 @@ class GameBoyAdvanceIO {
 		return (value >>> rotate) | (value << (32 - rotate));
 	}
 	loadU8(offset) {
+		if (
+			offset == (this.SIODATA8 | 1) &&
+			this.sio.mode == this.sio.SIO_UART
+		) {
+			// SIODATA8 occupies only the low byte; probing its unused high lane
+			// must not consume a byte from the UART receive FIFO.
+			return 0;
+		}
 		var odd = offset & 0x0001;
 		var value = this.loadU16(offset & 0xfffe);
 		return (value >>> (odd << 3)) & 0xff;
@@ -406,7 +414,8 @@ class GameBoyAdvanceIO {
 			case this.SIODATA8:
 				if (
 					this.sio.mode == this.sio.SIO_NORMAL_8 ||
-					this.sio.mode == this.sio.SIO_MULTI
+					this.sio.mode == this.sio.SIO_MULTI ||
+					this.sio.mode == this.sio.SIO_UART
 				) {
 					return this.sio.readData8();
 				}
@@ -424,6 +433,23 @@ class GameBoyAdvanceIO {
 				// Reading either receive half acknowledges the receive flag.
 				this.registers[this.JOYSTAT >> 1] &= ~0x0008;
 				return this.registers[offset >> 1];
+
+			// mGBA returns zero for these unused I/O addresses. Keep this list
+			// separate from the fallback for other unmapped addresses.
+			case 0x066:
+			case 0x06a:
+			case 0x06e:
+			case 0x076:
+			case 0x07a:
+			case 0x07e:
+			case 0x086:
+			case 0x08a:
+			case 0x136:
+			case 0x142:
+			case 0x15a:
+			case 0x206:
+			case 0x302:
+				return 0;
 
 			default:
 				this.core.WARN(
@@ -446,16 +472,10 @@ class GameBoyAdvanceIO {
 			case this.GREENSWP:
 			case this.GREENSWP | 1:
 			case this.WININ:
-				this.value & 0x3f;
-				break;
 			case this.WININ | 1:
-				this.value & 0x3f;
-				break;
 			case this.WINOUT:
-				this.value & 0x3f;
-				break;
 			case this.WINOUT | 1:
-				this.value & 0x3f;
+				// The merged 16-bit handlers apply each register's write mask.
 				break;
 			case this.SOUND1CNT_LO:
 			case this.SOUND1CNT_LO | 1:
@@ -483,8 +503,9 @@ class GameBoyAdvanceIO {
 			case this.IF:
 			case this.IME:
 				break;
+			case this.SOUNDBIAS:
 			case this.SOUNDBIAS | 1:
-				this.STUB_REG("sound", offset);
+				// Both byte lanes are supported through the merged 16-bit write below.
 				break;
 			case this.HALTCNT:
 				value &= 0x80;
@@ -531,7 +552,14 @@ class GameBoyAdvanceIO {
 				break;
 			case this.SIODATA8:
 			case this.SIODATA8 | 1:
-				if (
+				if (offset == (this.SIODATA8 | 1) && this.sio.mode == this.sio.SIO_UART) {
+					// SIODATA8 uses only its low byte; writing the high byte does not
+					// enqueue or transmit another UART character.
+					return;
+				}
+				if (this.sio.mode == this.sio.SIO_UART) {
+					value &= 0x00ff;
+				} else if (
 					this.sio.mode != this.sio.SIO_NORMAL_8 &&
 					this.sio.mode != this.sio.SIO_MULTI
 				) {
@@ -539,7 +567,7 @@ class GameBoyAdvanceIO {
 				}
 				break;
 			default:
-				this.STUB_REG("8-bit I/O", offset);
+				// Merge byte lanes and let the 16-bit handler report unsupported registers.
 				break;
 		}
 
@@ -896,11 +924,15 @@ class GameBoyAdvanceIO {
 			case this.SIODATA8:
 				if (
 					this.sio.mode != this.sio.SIO_NORMAL_8 &&
-					this.sio.mode != this.sio.SIO_MULTI
+					this.sio.mode != this.sio.SIO_MULTI &&
+					this.sio.mode != this.sio.SIO_UART
 				) {
 					this.STUB_REG("SIO", offset);
 				} else if (this.sio.mode == this.sio.SIO_NORMAL_8) {
 					value &= 0x00ff;
+				} else if (this.sio.mode == this.sio.SIO_UART) {
+					value &= 0x00ff;
+					this.sio.writeUARTData(value);
 				}
 				break;
 			case this.RCNT:

@@ -1,13 +1,79 @@
+var memoryViewsAreLittleEndian =
+	new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
+
+var GBA_GPIO_PRODUCT_CODES = [
+	"AXVJ", "AXVE", "AXVP", "AXVI", "AXVS", "AXVD", "AXVF",
+	"AXPJ", "AXPE", "AXPP", "AXPI", "AXPS", "AXPD", "AXPF",
+	"BPEJ", "BPEE", "BPEP", "BPEI", "BPES", "BPED", "BPEF",
+	"BLJJ", "BLJK", "BLVJ", "BR4J", "BKAJ",
+	"U3IJ", "U3IE", "U3IP", "U32J", "U32E", "U32P", "U33J",
+	"RZWJ", "RZWE", "RZWP", "V49J", "V49E", "V49P", "2GBP"
+];
+
+function romContainsMarker(romBytes, marker, start) {
+	var firstByte = marker.charCodeAt(0);
+	var position = romBytes.indexOf(firstByte, start || 0);
+	while (position >= 0 && position + marker.length <= romBytes.length) {
+		var matches = true;
+		for (var index = 1; index < marker.length; ++index) {
+			if (romBytes[position + index] != marker.charCodeAt(index)) {
+				matches = false;
+				break;
+			}
+		}
+		if (matches) {
+			return true;
+		}
+		position = romBytes.indexOf(firstByte, position + 1);
+	}
+	return false;
+}
+
+function validSavedataStateValue(value, maximum) {
+	return Number.isInteger(value) && value >= 0 && value <= maximum;
+}
+
+function validFlashCommand(flash, value) {
+	return (
+		value === 0 ||
+		value === flash.COMMAND_WIPE ||
+		value === flash.COMMAND_ERASE_SECTOR ||
+		value === flash.COMMAND_ERASE ||
+		value === flash.COMMAND_ID ||
+		value === flash.COMMAND_WRITE ||
+		value === flash.COMMAND_SWITCH_BANK ||
+		value === flash.COMMAND_TERMINATE_ID
+	);
+}
+
 class MemoryView {
 	constructor(memory, offset) {
 		// this.inherit();
-		this.buffer = memory;
-		this.view = new DataView(
-			this.buffer,
-			typeof offset === "number" ? offset : 0
-		);
+		this.setData(memory, offset);
 		this.mask = memory.byteLength - 1;
 		this.resetMask();
+	}
+	setData(memory, offset) {
+		this.buffer = memory;
+		this.byteOffset = typeof offset === "number" ? offset : 0;
+		this.view = new DataView(this.buffer, this.byteOffset);
+		this.bytes = new Uint8Array(this.buffer, this.byteOffset);
+		this.signedBytes = new Int8Array(this.buffer, this.byteOffset);
+		var byteLength = this.bytes.byteLength;
+		this.halfwords = null;
+		this.signedHalfwords = null;
+		this.words = null;
+		if (
+			memoryViewsAreLittleEndian &&
+			!(this.byteOffset & 1) &&
+			!(byteLength & 1)
+		) {
+			this.halfwords = new Uint16Array(this.buffer, this.byteOffset);
+			this.signedHalfwords = new Int16Array(this.buffer, this.byteOffset);
+			if (!(this.byteOffset & 3) && !(byteLength & 3)) {
+				this.words = new Int32Array(this.buffer, this.byteOffset);
+			}
+		}
 	}
 	resetMask() {
 		this.mask8 = this.mask & 0xffffffff;
@@ -15,41 +81,56 @@ class MemoryView {
 		this.mask32 = this.mask & 0xfffffffc;
 	}
 	load8(offset) {
-		return this.view.getInt8(offset & this.mask8);
+		return this.signedBytes[offset & this.mask8];
 	}
 	load16(offset) {
 		// Unaligned 16-bit loads are unpredictable...let's just pretend they work
-		return this.view.getInt16(offset & this.mask, true);
+		offset &= this.mask;
+		return this.signedHalfwords && !(offset & 1)
+			? this.signedHalfwords[offset >> 1]
+			: this.view.getInt16(offset, true);
 	}
 	loadU8(offset) {
-		return this.view.getUint8(offset & this.mask8);
+		return this.bytes[offset & this.mask8];
 	}
 	loadU16(offset) {
 		// Unaligned 16-bit loads are unpredictable...let's just pretend they work
-		return this.view.getUint16(offset & this.mask, true);
+		offset &= this.mask;
+		return this.halfwords && !(offset & 1)
+			? this.halfwords[offset >> 1]
+			: this.view.getUint16(offset, true);
 	}
 	load32(offset) {
 		// Unaligned 32-bit loads are "rotated" so they make some semblance of sense
 		var rotate = (offset & 3) << 3;
-		var mem = this.view.getInt32(offset & this.mask32, true);
+		var alignedOffset = offset & this.mask32;
+		var mem = this.words
+			? this.words[alignedOffset >> 2]
+			: this.view.getInt32(alignedOffset, true);
 		return (mem >>> rotate) | (mem << (32 - rotate));
 	}
 	store8(offset, value) {
-		this.view.setInt8(offset & this.mask8, value);
+		this.bytes[offset & this.mask8] = value;
 	}
 	store16(offset, value) {
-		this.view.setInt16(offset & this.mask16, value, true);
+		offset &= this.mask16;
+		if (this.halfwords) {
+			this.halfwords[offset >> 1] = value;
+		} else {
+			this.view.setInt16(offset, value, true);
+		}
 	}
 	store32(offset, value) {
-		this.view.setInt32(offset & this.mask32, value, true);
+		offset &= this.mask32;
+		if (this.words) {
+			this.words[offset >> 2] = value;
+		} else {
+			this.view.setInt32(offset, value, true);
+		}
 	}
 	invalidatePage(address) {}
 	replaceData(memory, offset) {
-		this.buffer = memory;
-		this.view = new DataView(
-			this.buffer,
-			typeof offset === "number" ? offset : 0
-		);
+		this.setData(memory, offset);
 		if (this.icache) {
 			this.icache = new Array(this.icache.length);
 		}
@@ -140,18 +221,22 @@ class ROMView extends MemoryView {
 	store8(offset, value) {}
 	store16(offset, value) {
 		if (offset < 0xca && offset >= 0xc4) {
-			if (!this.gpio) {
+			if (this.gpio === undefined) {
 				this.gpio = this.mmu.allocGPIO(this);
 			}
-			this.gpio.store16(offset, value);
+			if (this.gpio) {
+				this.gpio.store16(offset, value);
+			}
 		}
 	}
 	store32(offset, value) {
 		if (offset < 0xca && offset >= 0xc4) {
-			if (!this.gpio) {
+			if (this.gpio === undefined) {
 				this.gpio = this.mmu.allocGPIO(this);
 			}
-			this.gpio.store32(offset, value);
+			if (this.gpio) {
+				this.gpio.store32(offset, value);
+			}
 		}
 	}
 }
@@ -553,6 +638,62 @@ class GameBoyAdvanceMMU {
 				this.memory[this.REGION_WORKING_IRAM].buffer
 			)
 		};
+		if (this.save instanceof SRAMSavedata) {
+			frost.savedata = {
+				type: "sram",
+				data: Serializer.prefix(this.save.buffer)
+			};
+		} else if (this.save instanceof FlashSavedata) {
+			var flashCycles = this.save.getCurrentCycle();
+			var flashBusyRemaining =
+				flashCycles !== null &&
+				Number.isFinite(this.save.busyUntil) &&
+				this.save.busyUntil > flashCycles
+					? this.save.busyUntil - flashCycles
+					: 0;
+			frost.savedata = {
+				type: "flash",
+				data: Serializer.prefix(this.save.buffer),
+				bank: this.save.bank === this.save.bank1 ? 1 : 0,
+				idMode: this.save.idMode,
+				first: this.save.first,
+				second: this.save.second,
+				command: this.save.command,
+				pendingCommand: this.save.pendingCommand,
+				pageWriteBytesRemaining: this.save.pageWriteBytesRemaining,
+				busyRemaining: flashBusyRemaining,
+				busySector: this.save.busySector,
+				busyBank: this.save.busyBank
+			};
+		} else if (this.save instanceof EEPROMSavedata) {
+			frost.savedata = {
+				type: "eeprom",
+				data: Serializer.prefix(this.save.buffer),
+				realSize: this.save.realSize,
+				exportSize: this.save.exportSize,
+				writeAddress: this.save.writeAddress,
+				readBitsRemaining: this.save.readBitsRemaining,
+				readAddress: this.save.readAddress,
+				command: this.save.command,
+				commandBitsRemaining: this.save.commandBitsRemaining
+			};
+		}
+		var cartView = this.memory[this.REGION_CART0];
+		if (
+			this.cart &&
+			cartView &&
+			cartView.gpio &&
+			typeof cartView.gpio.freeze === "function"
+		) {
+			frost.cartridgeGPIO = cartView.gpio.freeze();
+		}
+		if (
+			this.cart &&
+			this.cart.tiltSensor &&
+			typeof this.cart.tiltSensor.freeze === "function"
+		) {
+			frost.tiltSensor = this.cart.tiltSensor.freeze();
+		}
 		if (this.bios) {
 			frost.biosLastFetchedOpcode = this.bios.lastFetchedOpcode;
 			frost.biosHLEStartupPending = this.bios.hleStartupPending;
@@ -564,11 +705,165 @@ class GameBoyAdvanceMMU {
 	defrost(frost) {
 		this.memory[this.REGION_WORKING_RAM].replaceData(frost.ram);
 		this.memory[this.REGION_WORKING_IRAM].replaceData(frost.iram);
+		var saveSnapshot = frost && frost.savedata;
+		var restoredSavedataState = false;
+		var expectedSaveType = this.save instanceof SRAMSavedata
+			? "sram"
+			: this.save instanceof FlashSavedata
+				? "flash"
+				: this.save instanceof EEPROMSavedata
+					? "eeprom"
+					: null;
+		if (
+			expectedSaveType &&
+			saveSnapshot &&
+			saveSnapshot.type === expectedSaveType
+		) {
+			var savedataBytes = saveSnapshot.data;
+			var isSavedataArrayBuffer =
+				savedataBytes instanceof ArrayBuffer ||
+				Object.prototype.toString.call(savedataBytes) === "[object ArrayBuffer]";
+			var savedataView = isSavedataArrayBuffer
+				? new Uint8Array(savedataBytes)
+				: ArrayBuffer.isView(savedataBytes)
+					? new Uint8Array(
+						savedataBytes.buffer,
+						savedataBytes.byteOffset,
+						savedataBytes.byteLength
+					)
+					: null;
+			if (
+				savedataView &&
+				savedataView.byteLength === this.save.buffer.byteLength
+			) {
+				var savedataBuffer = savedataView.buffer.slice(
+					savedataView.byteOffset,
+					savedataView.byteOffset + savedataView.byteLength
+				);
+				this.save.replaceData(savedataBuffer);
+				restoredSavedataState = true;
+				if (expectedSaveType === "flash") {
+					var flash = this.save;
+					flash.bank =
+						saveSnapshot.bank === 1 && flash.bank1
+							? flash.bank1
+							: flash.bank0;
+					flash.idMode = saveSnapshot.idMode === true;
+					flash.first = validSavedataStateValue(
+						saveSnapshot.first,
+						0xff
+					)
+						? saveSnapshot.first
+						: 0;
+					flash.second = validSavedataStateValue(
+						saveSnapshot.second,
+						0xff
+					)
+						? saveSnapshot.second
+						: 0;
+					flash.command = validFlashCommand(flash, saveSnapshot.command)
+						? saveSnapshot.command
+						: 0;
+					flash.pendingCommand = validFlashCommand(
+						flash,
+						saveSnapshot.pendingCommand
+					)
+						? saveSnapshot.pendingCommand
+						: 0;
+					flash.pageWriteBytesRemaining = validSavedataStateValue(
+						saveSnapshot.pageWriteBytesRemaining,
+						0x80
+					)
+						? saveSnapshot.pageWriteBytesRemaining
+						: 0;
+				} else if (expectedSaveType === "eeprom") {
+					var eeprom = this.save;
+					var realSize = saveSnapshot.realSize;
+					eeprom.realSize =
+						realSize === 0x200 || realSize === 0x2000 ? realSize : 0;
+					eeprom.addressBits = eeprom.realSize
+						? Math.log2(eeprom.realSize / 8)
+						: 0;
+					eeprom.exportSize =
+						saveSnapshot.exportSize === 0x200 ||
+						saveSnapshot.exportSize === 0x2000
+							? saveSnapshot.exportSize
+							: eeprom.realSize || eeprom.buffer.byteLength;
+					eeprom.writeAddress = validSavedataStateValue(
+						saveSnapshot.writeAddress,
+						eeprom.buffer.byteLength * 8
+					)
+						? saveSnapshot.writeAddress
+						: 0;
+					eeprom.readBitsRemaining = validSavedataStateValue(
+						saveSnapshot.readBitsRemaining,
+						68
+					)
+						? saveSnapshot.readBitsRemaining
+						: 0;
+					eeprom.readAddress = validSavedataStateValue(
+						saveSnapshot.readAddress,
+						eeprom.buffer.byteLength * 8
+					)
+						? saveSnapshot.readAddress
+						: 0;
+					eeprom.command = validSavedataStateValue(
+						saveSnapshot.command,
+						eeprom.COMMAND_READ
+					)
+						? saveSnapshot.command
+						: eeprom.COMMAND_NULL;
+					eeprom.commandBitsRemaining = validSavedataStateValue(
+						saveSnapshot.commandBitsRemaining,
+						80
+					)
+						? saveSnapshot.commandBitsRemaining
+						: 0;
+				}
+				this.save.writePending = true;
+			}
+		}
+		var cartView = this.memory[this.REGION_CART0];
+		if (this.cart && frost.cartridgeGPIO && cartView) {
+			if (!cartView.gpio) {
+				cartView.gpio = this.allocGPIO(cartView);
+			}
+			if (cartView.gpio && typeof cartView.gpio.defrost === "function") {
+				cartView.gpio.defrost(frost.cartridgeGPIO);
+			}
+		}
+		if (
+			this.cart &&
+			this.cart.tiltSensor &&
+			frost.tiltSensor &&
+			typeof this.cart.tiltSensor.defrost === "function"
+		) {
+			this.cart.tiltSensor.defrost(frost.tiltSensor);
+		}
 		if (this.save instanceof FlashSavedata) {
-			// Flash's short-lived busy window is not part of the save-state data.
-			// Clear it on restore so a restored CPU cycle count cannot leave reads
-			// polling against an operation that happened after the snapshot.
+			// Restore only the remaining Flash busy window. Older snapshots have no
+			// savedata state, so clear timers from operations after that snapshot.
 			this.save.clearFlashBusy();
+			var flash = this.save;
+			var busyRemaining = saveSnapshot && saveSnapshot.busyRemaining;
+			var busySector = saveSnapshot && saveSnapshot.busySector;
+			var busyBank = saveSnapshot && saveSnapshot.busyBank;
+			var cycles = flash.getCurrentCycle();
+			var lastSector = (flash.buffer.byteLength >> 12) - 1;
+			if (
+				restoredSavedataState &&
+				cycles !== null &&
+				validSavedataStateValue(busyRemaining, flash.ERASE_SECTOR_CYCLES) &&
+				busyRemaining > 0 &&
+				(busySector === -1 ||
+					validSavedataStateValue(busySector, lastSector)) &&
+				(busyBank === 0 || (busyBank === 1 && flash.bank1))
+			) {
+				flash.busyUntil = cycles + busyRemaining;
+				flash.busySector = busySector;
+				flash.busyBank = busyBank;
+				flash.lastObservedCycle = cycles;
+			}
 		}
 		if (this.bios) {
 			this.bios.lastFetchedOpcode =
@@ -625,7 +920,8 @@ class GameBoyAdvanceMMU {
 			code: null,
 			maker: null,
 			memory: rom,
-			saveType: null
+			saveType: null,
+			hasGPIO: false
 		};
 
 		var lo = new ROMView(rom);
@@ -676,56 +972,80 @@ class GameBoyAdvanceMMU {
 			}
 			cart.maker = maker;
 
-			// Find savedata type
-			var state = "";
-			var next;
-			var terminal = false;
-			var markerEnd = -1;
-			for (var i = 0xe4; i < rom.byteLength && !terminal; ++i) {
-				next = String.fromCharCode(lo.loadU8(i));
-				state += next;
-				switch (state) {
-					case "F":
-					case "FL":
-					case "FLA":
-					case "FLAS":
-					case "FLASH":
-					case "FLASH_":
-					case "FLASH5":
-					case "FLASH51":
-					case "FLASH512":
-					case "FLASH512_":
-					case "FLASH1":
-					case "FLASH1M":
-					case "FLASH1M_":
-					case "S":
-					case "SR":
-					case "SRA":
-					case "SRAM":
-					case "SRAM_":
-					case "SRAM_F":
-					case "SRAM_F_":
-					case "E":
-					case "EE":
-					case "EEP":
-					case "EEPR":
-					case "EEPRO":
-					case "EEPROM":
-					case "EEPROM_":
-						break;
-					case "FLASH_V":
-					case "FLASH512_V":
-					case "FLASH1M_V":
-					case "SRAM_V":
-					case "SRAM_F_V":
-					case "EEPROM_V":
-						cart.saveType = state;
-						markerEnd = i + 1;
-						terminal = true;
-						break;
-					default:
-						state = next;
-						break;
+			// Find savedata type. Typed-array indexOf performs the long ROM scan in
+			// native code instead of allocating a growing string for every byte.
+			// Choose the earliest completed marker to preserve the old linear scan's
+			// first-match behavior.
+			var romBytes = new Uint8Array(rom);
+			// Only cartridges with known GPIO hardware expose the ROM window as
+			// registers; ordinary cartridge writes at 0xC4-0xC8 are ignored.
+			cart.hasGPIO =
+				GBA_GPIO_PRODUCT_CODES.indexOf(cart.code) >= 0 ||
+				romContainsMarker(romBytes, "SIIRTC_V", 0xc0);
+			var saveMarkerGroups = [
+				{
+					firstByte: 0x46,
+					markers: ["FLASH_V", "FLASH512_V", "FLASH1M_V"]
+				},
+				{ firstByte: 0x53, markers: ["SRAM_V", "SRAM_F_V"] },
+				{ firstByte: 0x45, markers: ["EEPROM_V"] }
+			];
+			var markerEnd = Infinity;
+			for (
+				var groupIndex = 0;
+				groupIndex < saveMarkerGroups.length;
+				++groupIndex
+			) {
+				var group = saveMarkerGroups[groupIndex];
+				var minimumMarkerLength = Infinity;
+				for (
+					var markerIndex = 0;
+					markerIndex < group.markers.length;
+					++markerIndex
+				) {
+					minimumMarkerLength = Math.min(
+						minimumMarkerLength,
+						group.markers[markerIndex].length
+					);
+				}
+				var position = romBytes.indexOf(group.firstByte, 0xe4);
+				while (
+					position >= 0 &&
+					position + minimumMarkerLength < markerEnd &&
+					position + minimumMarkerLength <= romBytes.length
+				) {
+					for (
+						markerIndex = 0;
+						markerIndex < group.markers.length;
+						++markerIndex
+					) {
+						var marker = group.markers[markerIndex];
+						if (position + marker.length > romBytes.length) {
+							continue;
+						}
+						var matches = true;
+						for (
+							var byteIndex = 1;
+							byteIndex < marker.length;
+							++byteIndex
+						) {
+							if (
+								romBytes[position + byteIndex] !=
+								marker.charCodeAt(byteIndex)
+							) {
+								matches = false;
+								break;
+							}
+						}
+						if (matches) {
+							var candidateEnd = position + marker.length;
+						if (candidateEnd < markerEnd) {
+							cart.saveType = marker;
+							markerEnd = candidateEnd;
+						}
+						}
+					}
+					position = romBytes.indexOf(group.firstByte, position + 1);
 				}
 			}
 			if (cart.saveType) {
@@ -734,14 +1054,13 @@ class GameBoyAdvanceMMU {
 					// marker before a more specific save-size marker. Search for
 					// those rare overrides with native byte search instead of
 					// scanning a large ROM one JavaScript character at a time.
-					var bytes = new Uint8Array(rom);
 					var hasMarker = function (marker) {
 						var firstByte = marker.charCodeAt(0);
-						var position = bytes.indexOf(firstByte, markerEnd);
-						while (position >= 0 && position + marker.length <= bytes.length) {
+						var position = romBytes.indexOf(firstByte, markerEnd);
+						while (position >= 0 && position + marker.length <= romBytes.length) {
 							var matches = true;
 							for (var markerIndex = 1; markerIndex < marker.length; ++markerIndex) {
-								if (bytes[position + markerIndex] != marker.charCodeAt(markerIndex)) {
+								if (romBytes[position + markerIndex] != marker.charCodeAt(markerIndex)) {
 									matches = false;
 									break;
 								}
@@ -749,7 +1068,7 @@ class GameBoyAdvanceMMU {
 							if (matches) {
 								return true;
 							}
-							position = bytes.indexOf(firstByte, position + 1);
+							position = romBytes.indexOf(firstByte, position + 1);
 						}
 						return false;
 					};
@@ -1110,9 +1429,8 @@ class GameBoyAdvanceMMU {
 						this.cpu.irq.audio.scheduleFIFODma(number, info);
 						break;
 					case 3:
-						// The DMA3 special-event source is not emulated. Avoid the old
-						// video-capture hook, which does not exist in this renderer.
-						this.core.WARN("DMA3 special timing is not supported");
+						// Video-capture DMA is triggered by the PPU at each eligible
+						// scanline. It remains armed here until that event arrives.
 						break;
 				}
 		}
@@ -1151,6 +1469,33 @@ class GameBoyAdvanceMMU {
 				this.serviceDma(i, dma, nextDmaCycle);
 				nextDmaCycle = Math.max(nextDmaCycle, dma.busyUntil);
 			}
+		}
+	}
+	runDisplayStartDma(eventCycle, vcount) {
+		if (eventCycle === undefined) {
+			eventCycle = this.cpu.cycles;
+		}
+		var video = this.core && this.core.video;
+		var dma = this.cpu.irq.dma[3];
+		if (
+			!video ||
+			!Number.isInteger(vcount) ||
+			vcount < 2 ||
+			vcount >= video.VERTICAL_PIXELS + 2 ||
+			!dma ||
+			!dma.enable ||
+			dma.timing != this.DMA_TIMING_CUSTOM ||
+			(dma.busyUntil && dma.busyUntil > eventCycle)
+		) {
+			return;
+		}
+		this.serviceDma(3, dma, eventCycle);
+		// DMA3 video capture covers scanlines 2 through 161 inclusive. Its
+		// enable flag is cleared when the final scanline transfer completes.
+		if (vcount === video.VERTICAL_PIXELS + 1 && dma.enable) {
+			dma.enable = false;
+			var io = this.memory[this.REGION_IO];
+			io.registers[this.DMA_REGISTER[3]] &= 0x7fe0;
 		}
 	}
 	serviceDma(number, info, startCycle) {
@@ -1516,6 +1861,9 @@ class GameBoyAdvanceMMU {
 		}
 	}
 	allocGPIO(rom) {
+		if (!this.cart || !this.cart.hasGPIO) {
+			return null;
+		}
 		return new GameBoyAdvanceGPIO(this.core, rom);
 	}
 }

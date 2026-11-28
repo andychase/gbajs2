@@ -348,6 +348,13 @@ class GameBoyAdvanceVideo {
 					this.renderPath.drawScanline(this.vcount);
 					this.cpu.mmu.runHblankDmas(eventCycle);
 				}
+				if (
+					this.vcount >= 2 &&
+					this.vcount < this.VERTICAL_PIXELS + 2 &&
+					typeof this.cpu.mmu.runDisplayStartDma == "function"
+				) {
+					this.cpu.mmu.runDisplayStartDma(eventCycle, this.vcount);
+				}
 				if (this.hblankIRQ) {
 					this.cpu.irq.raiseIRQ(this.cpu.irq.IRQ_HBLANK);
 				}

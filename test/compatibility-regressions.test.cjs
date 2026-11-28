@@ -117,6 +117,7 @@ const irqSource = fs.readFileSync(path.join(root, "js/irq.js"), "utf8");
 const ioSource = fs.readFileSync(path.join(root, "js/io.js"), "utf8");
 const keypadSource = fs.readFileSync(path.join(root, "js/keypad.js"), "utf8");
 const sioSource = fs.readFileSync(path.join(root, "js/sio.js"), "utf8");
+const linkSource = fs.readFileSync(path.join(root, "js/link.js"), "utf8");
 const audioSource = fs.readFileSync(path.join(root, "js/audio.js"), "utf8");
 const gpioSource = fs.readFileSync(path.join(root, "js/gpio.js"), "utf8");
 const armSource = fs.readFileSync(path.join(root, "js/arm.js"), "utf8");
@@ -182,7 +183,9 @@ vm.runInContext(
 		"globalThis.SerializerTest = Serializer;\n" +
 		"globalThis.PointerTest = Pointer;\n" +
 		`${sioSource}\n` +
-		"globalThis.SIOTest = GameBoyAdvanceSIO;",
+		"globalThis.SIOTest = GameBoyAdvanceSIO;\n" +
+		`${linkSource}\n` +
+		"globalThis.LocalLinkTest = GameBoyAdvanceLocalLink;",
 	context
 );
 vm.runInContext(
@@ -239,6 +242,7 @@ const BoktaiGPIO = context.BoktaiGPIOTest;
 const LightSensor = context.LightSensorTest;
 const TiltSensor = context.TiltSensorTest;
 const SIO = context.SIOTest;
+const LocalLink = context.LocalLinkTest;
 const Audio = context.AudioTest;
 const GPIO = context.GPIOTest;
 const RTC = context.RTCTest;
@@ -448,7 +452,7 @@ test("pausing persists cartridge writes that have not reached local storage", ()
 				++flushes;
 			}
 		};
-		gba.storeSavedata = () => { ++stores; };
+		gba.storeSavedata = () => { ++stores; return true; };
 
 		gba.pause();
 
@@ -457,6 +461,106 @@ test("pausing persists cartridge writes that have not reached local storage", ()
 		assert.equal(gba.mmu.save.writePending, false);
 		assert.equal(flushes, state.expectedStores);
 	}
+});
+
+test("failed save-state restoration rolls the emulator back to its prior state", () => {
+	const gba = Object.create(GBA.prototype);
+	const original = { value: 42 };
+	const restoreError = new Error("invalid state data");
+	gba.freeze = () => ({ value: original.value });
+	gba.defrost = (state) => {
+		original.value = state.value;
+		if (state.fail) {
+			throw restoreError;
+		}
+	};
+
+	assert.throws(
+		() => gba.restoreState({ value: 99, fail: true }),
+		(error) => error === restoreError
+	);
+	assert.equal(original.value, 42);
+});
+
+test("failed battery writes stay dirty and retry after a short delay", () => {
+	const gba = Object.create(GBA.prototype);
+	let stores = 0;
+	let allowStore = false;
+	let warnings = 0;
+	let failures = 0;
+	let recoveries = 0;
+	Object.assign(gba, {
+		keypad: null,
+		step() {},
+		audio: { flushWorkletSamples() {} },
+		irq: { stopped: false },
+		seenSave: true,
+		savedataRetryFrames: 0,
+		savedataStoreFailed: false,
+		mmu: {
+			save: { writePending: false },
+			saveNeedsFlush() { return this.save.writePending; },
+			flushSave() { this.save.writePending = false; }
+		},
+		WARN() { ++warnings; },
+		storeSavedata() {
+			++stores;
+			return allowStore;
+		},
+		onSavedataStoreError() { ++failures; },
+		onSavedataStoreRecovered() { ++recoveries; }
+	});
+
+	assert.doesNotThrow(() => gba.advanceFrame());
+	assert.equal(stores, 1);
+	assert.equal(gba.seenSave, true);
+	assert.equal(gba.savedataRetryFrames, 60);
+	assert.equal(gba.savedataStoreFailed, true);
+	assert.equal(failures, 1);
+	assert.equal(warnings, 0);
+
+	for (let i = 0; i < 59; ++i) {
+		gba.advanceFrame();
+	}
+	assert.equal(stores, 1, "storage failures should not be retried every frame");
+	allowStore = true;
+	gba.advanceFrame();
+	assert.equal(stores, 2);
+	assert.equal(gba.seenSave, false);
+	assert.equal(gba.savedataRetryFrames, 0);
+	assert.equal(gba.savedataStoreFailed, false);
+	assert.equal(recoveries, 1);
+});
+
+test("reset and game replacement keep the current cartridge when battery storage fails", () => {
+	const gba = Object.create(GBA.prototype);
+	let clears = 0;
+	let loads = 0;
+	Object.assign(gba, {
+		paused: false,
+		running: true,
+		runGeneration: 3,
+		queue: null,
+		audio: { pause() {} },
+		seenSave: true,
+		mmu: {
+			save: { writePending: false },
+			saveNeedsFlush() { return this.save.writePending; },
+			flushSave() { this.save.writePending = false; },
+			clear() { ++clears; },
+			loadRom() { ++loads; return {}; }
+		},
+		storeSavedata() { return false; },
+		WARN() {}
+	});
+
+	assert.equal(gba.reset(), false);
+	assert.equal(gba.lastSavedataResetBlocked, true);
+	assert.equal(clears, 0, "reset must not clear the active cartridge");
+	assert.equal(gba.seenSave, true);
+	assert.equal(gba.running, false);
+	assert.equal(gba.setRom(new ArrayBuffer(4)), false);
+	assert.equal(loads, 0, "replacement ROM must not load over an unpersisted save");
 });
 
 test("stable playback waits for the render worker instead of advancing past a pending frame", () => {
@@ -673,7 +777,7 @@ test("stable playback prevents duplicate loops and stale callbacks after resume"
 	}
 });
 
-test("pagehide persists the latest pending battery save", () => {
+test("pagehide persists pending battery saves and beforeunload warns after storage failure", () => {
 	const previousAddEventListener = context.window.addEventListener;
 	const previousQueueFrame = context.window.queueFrame;
 	const listeners = Object.create(null);
@@ -696,9 +800,21 @@ test("pagehide persists the latest pending battery save", () => {
 		};
 
 		assert.equal(typeof listeners.pagehide, "function");
+		assert.equal(typeof listeners.beforeunload, "function");
 		listeners.pagehide();
 		assert.deepEqual(events, ["store", "flush"]);
 		assert.equal(gba.seenSave, false);
+
+		gba.mmu.save.writePending = true;
+		gba.seenSave = true;
+		gba.storeSavedata = () => false;
+		let prevented = false;
+		const beforeUnloadResult = listeners.beforeunload({
+			preventDefault() { prevented = true; }
+		});
+		assert.equal(prevented, true);
+		assert.equal(beforeUnloadResult, "");
+		assert.equal(gba.seenSave, true, "failed persistence must remain pending");
 	} finally {
 		if (previousAddEventListener === undefined) {
 			delete context.window.addEventListener;
@@ -879,6 +995,7 @@ test("reset saves pending cartridge data before clearing the old cartridge", () 
 		gba.storeSavedata = () => {
 			++stores;
 			order.push("store");
+			return true;
 		};
 
 		gba.reset();
@@ -1362,7 +1479,7 @@ function timedDivisionHarness(nextEvent) {
 	return { irq, cpu };
 }
 
-function saveMemoryMmu(saveMarker, productCode, keypad) {
+function saveMemoryMmu(saveMarker, productCode, keypad, gpioMarker = "") {
 	const mmu = new MMU();
 	mmu.cpu = { gprs: [], PC: 15, instructionWidth: 4 };
 	mmu.core = {
@@ -1389,6 +1506,9 @@ function saveMemoryMmu(saveMarker, productCode, keypad) {
 	}
 	for (let index = 0; index < saveMarker.length; ++index) {
 		view.setUint8(0xe4 + index, saveMarker.charCodeAt(index));
+	}
+	for (let index = 0; index < gpioMarker.length; ++index) {
+		view.setUint8(0x180 + index, gpioMarker.charCodeAt(index));
 	}
 	mmu.loadRom(rom, true);
 	return mmu;
@@ -1536,6 +1656,12 @@ test("cartridges without a save signature expose an open-bus save region", () =>
 		mmu.store8(address, 0x12);
 		assert.equal(mmu.loadU8(address), 0xff);
 	}
+});
+
+test("ROM save signature detection keeps the earliest complete marker", () => {
+	assert.equal(saveMemoryMmu("EEPROM_V SRAM_V").cart.saveType, "EEPROM_V");
+	assert.equal(saveMemoryMmu("SRAM_V EEPROM_V").cart.saveType, "SRAM_V");
+	assert.equal(saveMemoryMmu("EEPROM_").cart.saveType, null);
 });
 
 test("versioned fast-SRAM markers map to standard 32 KiB SRAM", () => {
@@ -1803,7 +1929,7 @@ test("an identity lookup cannot load a save after its cartridge was replaced", a
 	}
 });
 
-test("a pending battery write keeps the old cartridge identity and byte snapshot", async () => {
+test("battery writes wait for a ROM identity instead of claiming asynchronous success", async () => {
 	const originalIdentifyRom = context.GameBoyAdvanceStateSlots.identifyRom;
 	let resolveIdentity;
 	const identity = "gbajs2-v1:TEST:1024:" + "a".repeat(64);
@@ -1827,17 +1953,17 @@ test("a pending battery write keeps the old cartridge identity and byte snapshot
 		const retrieval = gba.retrieveSavedata();
 		await Promise.resolve();
 		mmu.save.view.setUint8(0, 0x41);
-		assert.equal(gba.storeSavedata(), true);
+		gba.seenSave = true;
+		assert.equal(gba.flushPendingSavedata(), false);
+		assert.equal(gba.seenSave, true);
 		mmu.save.view.setUint8(0, 0x99);
 		mmu.cart = replacementCart;
 		resolveIdentity(identity);
 		assert.equal(await retrieval, false);
 		await Promise.resolve();
 		assert.equal(oldCart.code, "TEST");
-		assert.equal(writes.length, 1);
-		assert.equal(writes[0].code, "TEST");
-		assert.equal(writes[0].romIdentity, identity);
-		assert.equal(writes[0].bytes[0], 0x41);
+		assert.equal(writes.length, 0, "a deferred write must not target a replaced cartridge");
+		assert.equal(gba.seenSave, true);
 	} finally {
 		context.GameBoyAdvanceStateSlots.identifyRom = originalIdentifyRom;
 	}
@@ -2186,6 +2312,7 @@ test("Flash chip and sector erases are marked for persistent save", () => {
 	gba.seenSave = false;
 	gba.storeSavedata = () => {
 		persistedSectorByte = save.view.getUint8(0x1000);
+		return true;
 	};
 	gba.pause();
 	assert.equal(persistedSectorByte, 0xff);
@@ -2197,6 +2324,8 @@ test("Flash byte programming keeps its timing window without DQ7 sector polling"
 	const base = mmu.BASE_CART_SRAM;
 	const save = mmu.save;
 	mmu.cpu.cycles = 100;
+	save.busySector = 3;
+	save.busyBank = 1;
 	save.view.setUint8(0x1234, 0x05);
 	save.view.setUint8(0x2234, 0x05);
 	save.view.setUint8(0x1234 + 0x10000, 0x56);
@@ -2309,7 +2438,7 @@ test("Flash busy polling does not leak across a save-state restore", () => {
 });
 
 test("GPIO register windows accept word writes without aborting the game", () => {
-	const mmu = saveMemoryMmu("SRAM_V");
+	const mmu = saveMemoryMmu("SRAM_V", "TEST", null, "SIIRTC_V");
 	const rom = mmu.memory[mmu.REGION_CART0];
 	const base = mmu.BASE_CART0;
 
@@ -2317,6 +2446,204 @@ test("GPIO register windows accept word writes without aborting the game", () =>
 	assert.equal(rom.gpio.direction, 0x0f);
 	assert.doesNotThrow(() => mmu.store32(base + 0xc8, 0x12340001));
 	assert.equal(rom.gpio.readWrite, 1);
+});
+
+test("cartridge GPIO is limited to detected peripherals", () => {
+	const ordinary = saveMemoryMmu("SRAM_V", "TEST");
+	const ordinaryView = ordinary.memory[ordinary.REGION_CART0];
+	const base = ordinary.BASE_CART0;
+	new DataView(ordinary.cart.memory).setUint16(0xc8, 0x1234, true);
+
+	ordinary.store16(base + 0xc8, 1);
+	ordinary.store16(base + 0xc6, 0x000f);
+	assert.equal(ordinary.cart.hasGPIO, false);
+	assert.equal(ordinaryView.gpio, null);
+	assert.equal(ordinary.loadU16(base + 0xc8), 0x1234);
+
+	const rtcByMarker = saveMemoryMmu("SRAM_V", "TEST", null, "SIIRTC_V");
+	rtcByMarker.store16(rtcByMarker.BASE_CART0 + 0xc8, 1);
+	assert.equal(rtcByMarker.cart.hasGPIO, true);
+	assert.ok(
+		rtcByMarker.memory[rtcByMarker.REGION_CART0].gpio.device instanceof RTC
+	);
+
+	const rtcByProductCode = saveMemoryMmu("FLASH1M_V", "AXVE");
+	rtcByProductCode.store16(rtcByProductCode.BASE_CART0 + 0xc8, 1);
+	assert.equal(rtcByProductCode.cart.hasGPIO, true);
+	assert.ok(
+		rtcByProductCode.memory[rtcByProductCode.REGION_CART0].gpio.device instanceof RTC
+	);
+
+	const boktai = saveMemoryMmu("EEPROM_V", "U3IE");
+	boktai.store16(boktai.BASE_CART0 + 0xc8, 1);
+	assert.ok(
+		boktai.memory[boktai.REGION_CART0].gpio.device instanceof BoktaiGPIO
+	);
+
+	const gyro = saveMemoryMmu("SRAM_V", "RZWE");
+	gyro.store16(gyro.BASE_CART0 + 0xc8, 1);
+	assert.ok(gyro.memory[gyro.REGION_CART0].gpio.device instanceof WarioGPIO);
+
+	const rumble = saveMemoryMmu("SRAM_V", "2GBP");
+	rumble.store16(rumble.BASE_CART0 + 0xc8, 1);
+	assert.ok(
+		rumble.memory[rumble.REGION_CART0].gpio.device instanceof CartridgeRumble
+	);
+});
+
+test("MMU save states recreate lazy GPIO and restore tilt cartridge samples", () => {
+	const mmu = saveMemoryMmu("", "KYGE", {
+		getGamepadAxis() {
+			return 0.75;
+		}
+	}, "SIIRTC_V");
+	const base = mmu.BASE_CART0;
+	mmu.store16(base + 0xc6, 0x0f);
+	mmu.store16(base + 0xc8, 1);
+	mmu.store16(base + 0xc4, 5);
+	const cartBuffer = mmu.cart.memory;
+	const savedTilt = mmu.cart.tiltSensor;
+	savedTilt.armed = true;
+	savedTilt.x = 0x245;
+	savedTilt.y = 0x3d1;
+	const savedRtc = mmu.memory[mmu.REGION_CART0].gpio.device;
+	savedRtc.transferStep = 2;
+	savedRtc.command = 6;
+	savedRtc.reading = 0x80;
+	savedRtc.bitsRead = 3;
+	savedRtc.bytesRemaining = 2;
+	savedRtc.time = [0x24, 0x06, 0x15, 0x06, 0x10, 0x20, 0x30];
+	const snapshot = mmu.freeze();
+	snapshot.ram = new ArrayBuffer(mmu.SIZE_WORKING_RAM);
+	snapshot.iram = new ArrayBuffer(mmu.SIZE_WORKING_IRAM);
+	assert.ok(snapshot.cartridgeGPIO);
+	assert.equal(snapshot.tiltSensor.type, "tilt");
+	assert.equal(snapshot.tiltSensor.armed, true);
+	assert.equal(snapshot.tiltSensor.x, 0x245);
+	assert.equal(snapshot.tiltSensor.y, 0x3d1);
+
+	mmu.clear();
+	mmu.loadRom(cartBuffer, true);
+	assert.equal(mmu.memory[mmu.REGION_CART0].gpio, undefined);
+	mmu.defrost(snapshot);
+
+	const restoredRtc = mmu.memory[mmu.REGION_CART0].gpio.device;
+	assert.equal(restoredRtc.transferStep, 2);
+	assert.equal(restoredRtc.command, 6);
+	assert.equal(restoredRtc.reading, 0x80);
+	assert.equal(restoredRtc.bitsRead, 3);
+	assert.equal(restoredRtc.bytesRemaining, 2);
+	assert.deepEqual(Array.from(restoredRtc.time), [0x24, 0x06, 0x15, 0x06, 0x10, 0x20, 0x30]);
+	assert.equal(mmu.cart.tiltSensor.armed, true);
+	assert.equal(mmu.cart.tiltSensor.x, 0x245);
+	assert.equal(mmu.cart.tiltSensor.y, 0x3d1);
+});
+
+test("MMU save states restore SRAM, Flash, EEPROM, and chip progress", async () => {
+	async function serializedSnapshot(mmu) {
+		const blob = Serializer.serialize(mmu.freeze());
+		return Serializer.deserealizeStream(
+			new DataView(await blob.arrayBuffer()),
+			new Pointer()
+		);
+	}
+
+	const sramMMU = saveMemoryMmu("SRAM_V");
+	sramMMU.save.bytes[0] = 0x35;
+	sramMMU.save.bytes[0x1234] = 0xa7;
+	const sramState = await serializedSnapshot(sramMMU);
+	assert.equal(sramState.savedata.type, "sram");
+	assert.equal(new Uint8Array(sramState.savedata.data)[0], 0x35);
+	sramMMU.save.bytes.fill(0x11);
+	sramMMU.defrost(sramState);
+	assert.equal(sramMMU.save.bytes[0], 0x35);
+	assert.equal(sramMMU.save.bytes[0x1234], 0xa7);
+	assert.equal(sramMMU.save.writePending, true);
+	const gba = Object.create(context.GBATest.prototype);
+	let persistedSRAMByte = null;
+	gba.mmu = sramMMU;
+	gba.seenSave = false;
+	gba.storeSavedata = () => {
+		persistedSRAMByte = sramMMU.save.bytes[0];
+		return true;
+	};
+	assert.equal(gba.flushPendingSavedata(), true);
+	assert.equal(persistedSRAMByte, 0x35);
+	assert.equal(sramMMU.save.writePending, false);
+
+	const flashMMU = saveMemoryMmu("FLASH1M_V");
+	const flash = flashMMU.save;
+	flash.bank = flash.bank1;
+	flash.bytes[0x10000] = 0x62;
+	flash.idMode = true;
+	flash.first = 0xaa;
+	flash.command = flash.COMMAND_WRITE;
+	const flashState = await serializedSnapshot(flashMMU);
+	flash.bytes.fill(0x22);
+	flash.bank = flash.bank0;
+	flashMMU.defrost(flashState);
+	assert.equal(flash.bytes[0x10000], 0x62);
+	assert.equal(flash.bank, flash.bank1);
+	assert.equal(flash.idMode, true);
+	assert.equal(flash.first, 0xaa);
+	assert.equal(flash.command, flash.COMMAND_WRITE);
+	assert.equal(flash.writePending, true);
+
+	const busyFlashMMU = saveMemoryMmu("FLASH512_V");
+	const busyFlash = busyFlashMMU.save;
+	const flashBase = busyFlashMMU.BASE_CART_SRAM;
+	busyFlashMMU.cpu.cycles = 1000;
+	busyFlash.view.setUint8(0x1000, 0x12);
+	busyFlash.view.setUint8(0x2000, 0x27);
+	busyFlashMMU.store8(flashBase + 0x5555, 0xaa);
+	busyFlashMMU.store8(flashBase + 0x2aaa, 0x55);
+	busyFlashMMU.store8(flashBase + 0x5555, busyFlash.COMMAND_ERASE);
+	busyFlashMMU.store8(flashBase + 0x5555, 0xaa);
+	busyFlashMMU.store8(flashBase + 0x2aaa, 0x55);
+	busyFlashMMU.store8(
+		flashBase + 0x1000,
+		busyFlash.COMMAND_ERASE_SECTOR
+	);
+	const busyFlashState = await serializedSnapshot(busyFlashMMU);
+	busyFlash.bytes.fill(0x33);
+	busyFlash.clearFlashBusy();
+	busyFlashMMU.cpu.cycles = 1000;
+	busyFlashMMU.defrost(busyFlashState);
+	assert.equal(busyFlash.busyUntil, 31000);
+	assert.equal(busyFlash.busySector, 1);
+	assert.equal(busyFlash.busyBank, 0);
+	assert.equal(busyFlashMMU.loadU8(flashBase + 0x1000), 0);
+	assert.equal(busyFlashMMU.loadU8(flashBase + 0x2000), 0x27);
+	busyFlashMMU.cpu.cycles = 31000;
+	assert.equal(busyFlashMMU.loadU8(flashBase + 0x1000), 0xff);
+	assert.equal(busyFlash.busyUntil, 0);
+
+	const eepromMMU = saveMemoryMmu("EEPROM_V");
+	const eeprom = eepromMMU.save;
+	eeprom.bytes[7] = 0xc4;
+	eeprom.realSize = 0x200;
+	eeprom.addressBits = 6;
+	eeprom.exportSize = 0x200;
+	eeprom.writeAddress = 73;
+	eeprom.readBitsRemaining = 17;
+	eeprom.readAddress = 91;
+	eeprom.command = eeprom.COMMAND_READ;
+	eeprom.commandBitsRemaining = 5;
+	const eepromState = await serializedSnapshot(eepromMMU);
+	eeprom.bytes.fill(0x33);
+	eeprom.realSize = 0x2000;
+	eeprom.exportSize = 0x2000;
+	eepromMMU.defrost(eepromState);
+	assert.equal(eeprom.bytes[7], 0xc4);
+	assert.equal(eeprom.realSize, 0x200);
+	assert.equal(eeprom.addressBits, 6);
+	assert.equal(eeprom.exportSize, 0x200);
+	assert.equal(eeprom.writeAddress, 73);
+	assert.equal(eeprom.readBitsRemaining, 17);
+	assert.equal(eeprom.readAddress, 91);
+	assert.equal(eeprom.command, eeprom.COMMAND_READ);
+	assert.equal(eeprom.commandBitsRemaining, 5);
+	assert.equal(eeprom.writePending, true);
 });
 
 test("EEPROM bus-width accesses do not crash the emulator", () => {
@@ -2369,7 +2696,10 @@ function videoHarness(events) {
 			cycles: 0,
 			mmu: {
 				runHblankDmas() { events.push(["hblank-dma", video.vcount]); },
-				runVblankDmas() { events.push(["vblank-dma", video.vcount]); }
+				runVblankDmas() { events.push(["vblank-dma", video.vcount]); },
+				runDisplayStartDma(cycle, vcount) {
+					events.push(["display-start-dma", vcount, cycle]);
+				}
 			},
 			irq: {
 				IRQ_VBLANK: 1,
@@ -3182,6 +3512,27 @@ test("worker memory does not dirty snapshots for unchanged values", () => {
 	assert.equal(memory.loadU16(0x1000), 0x4321);
 });
 
+test("memory views keep little-endian signed and rotated access semantics", () => {
+	const memory = new MemoryBlock(32, 3);
+	memory.store32(4, 0x89abcdef | 0);
+
+	assert.equal(memory.load8(4), -17);
+	assert.equal(memory.loadU8(4), 0xef);
+	assert.equal(memory.load16(4), -0x3211);
+	assert.equal(memory.loadU16(4), 0xcdef);
+	assert.equal(memory.load32(4), 0x89abcdef | 0);
+	assert.equal(memory.load32(5), 0xef89abcd | 0);
+
+	memory.store8(9, 0x34);
+	memory.store8(10, 0x12);
+	assert.equal(memory.loadU16(9), 0x1234);
+
+	const replacement = new ArrayBuffer(32);
+	memory.replaceData(replacement);
+	memory.store32(0, 0x76543210);
+	assert.equal(memory.load32(0), 0x76543210);
+});
+
 test("worker renderer applies OAM writes one scanline after they are received", () => {
 	const workerContext = vm.createContext({ console, Blob });
 	workerContext.importScripts = () => {};
@@ -3333,6 +3684,14 @@ test("video timing starts at VCOUNT 0 and draws visible lines before Hblank DMA"
 		.map(([, line]) => line);
 	assert.equal(hblankDmaLines.length, video.VERTICAL_PIXELS);
 	assert.ok(hblankDmaLines.every((line) => line < video.VERTICAL_PIXELS));
+	const captureDmaLines = events
+		.filter(([kind]) => kind === "display-start-dma")
+		.map(([, line]) => line);
+	assert.deepEqual(
+		captureDmaLines,
+		Array.from({ length: 160 }, (_, index) => index + 2),
+		"DMA3 display capture starts at line 2 and includes line 161"
+	);
 });
 
 test("HBlank DMA OAM updates enter the latched OBJ pipeline on the following scanline", () => {
@@ -4658,6 +5017,31 @@ test("HALTCNT STOP enters a frozen state and only an enabled wake IRQ resumes it
 	assert.equal(raisedCpuIRQ, false);
 });
 
+test("BIOS Stop SWI enters STOP and honors an already pending wake source", () => {
+	const { irq, warnings } = softwareInterruptHarness();
+	const audioPauseCalls = [];
+	irq.core.audio = { pause(value) { audioPauseCalls.push(value); } };
+	irq.enabledIRQs = irq.MASK_KEYPAD;
+	irq.interruptFlags = 0;
+
+	assert.doesNotThrow(() => irq.swi(0x03));
+	assert.equal(irq.stopped, true);
+	assert.equal(irq.halted, false);
+	assert.deepEqual(audioPauseCalls, [true]);
+	assert.deepEqual(warnings, []);
+
+	const { irq: alreadyAwake } = softwareInterruptHarness();
+	const awakePauseCalls = [];
+	alreadyAwake.core.audio = {
+		pause(value) { awakePauseCalls.push(value); }
+	};
+	alreadyAwake.enabledIRQs = alreadyAwake.MASK_KEYPAD;
+	alreadyAwake.interruptFlags = alreadyAwake.MASK_KEYPAD;
+	alreadyAwake.swi(0x03);
+	assert.equal(alreadyAwake.stopped, false);
+	assert.deepEqual(awakePauseCalls, []);
+});
+
 test("STOP exits the frame step without spinning or retaining a stale frame", () => {
 	const gba = Object.create(GBA.prototype);
 	let steps = 0;
@@ -4724,6 +5108,459 @@ test("IntrWait preserves unrelated IF flags and only discards requested stale fl
 	irq.swi(0x04);
 	assert.equal(irq.interruptFlags, unrelated);
 	assert.equal(traps, 2);
+});
+
+function createLocalLinkHarness() {
+	const groups = new Map();
+	let timerId = 0;
+	let sessionCounter = 0;
+	const timers = new Map();
+	const intervals = new Map();
+	class FakeBroadcastChannel {
+		constructor(name) {
+			this.name = name;
+			this.onmessage = null;
+			let group = groups.get(name);
+			if (!group) {
+				group = new Set();
+				groups.set(name, group);
+			}
+			group.add(this);
+			this.group = group;
+		}
+		postMessage(data) {
+			const copy = JSON.parse(JSON.stringify(data));
+			for (const channel of this.group) {
+				if (channel !== this && channel.onmessage) {
+					channel.onmessage({ data: copy });
+				}
+			}
+		}
+		close() {
+			this.group.delete(this);
+		}
+	}
+	function makeCore(playerId, room, romIdentity) {
+		const sio = new SIO();
+		const io = {
+			SIODATA32_LO: 0x120,
+			SIODATA32_HI: 0x122,
+			SIOCNT: 0x128,
+			SIODATA8: 0x12a,
+			SIOMLT_SEND: 0x12a,
+			RCNT: 0x134,
+			registers: new Uint16Array(0x200)
+		};
+		const interrupts = [];
+		const polls = [];
+		const core = {
+			cpu: { cycles: 500 },
+			io,
+			sio,
+			mmu: { cart: { code: "TEST", memory: new ArrayBuffer(0x200) } },
+			saveRomIdentity: romIdentity,
+			INFO() {},
+			irq: {
+				IRQ_SIO: 7,
+				pollNextEvent() { polls.push(true); },
+				raiseIRQ(type) { interrupts.push(type); }
+			}
+		};
+		sio.core = core;
+		sio.clear();
+		const link = new LocalLink(core, {
+			room,
+			playerId,
+			romIdentity,
+			BroadcastChannel: FakeBroadcastChannel,
+			sessionId: "session-" + playerId + "-" + (++sessionCounter),
+			setTimeout(callback) {
+				const id = ++timerId;
+				timers.set(id, callback);
+				return id;
+			},
+			clearTimeout(id) { timers.delete(id); },
+			setInterval(callback) {
+				const id = ++timerId;
+				intervals.set(id, callback);
+				return id;
+			},
+			clearInterval(id) { intervals.delete(id); },
+			now() { return 1000; }
+		});
+		return { core, io, sio, link, interrupts, polls };
+	}
+	return { makeCore, timers, intervals };
+}
+
+test("local UART link exchanges bytes and propagates receive backpressure", async () => {
+	const network = createLocalLinkHarness();
+	const sender = network.makeCore(0, "uart-room", "rom-uart");
+	const receiver = network.makeCore(1, "uart-room", "rom-uart");
+	await sender.link.connect();
+	await receiver.link.connect();
+	sender.sio.setMode(sender.sio.SIO_UART);
+	receiver.sio.setMode(receiver.sio.SIO_UART);
+	const control = 0x4000 | 0x0400 | 0x0800 | 0x0080 | 0x0004;
+	sender.sio.writeSIOCNT(0x3000 | control);
+	receiver.sio.writeSIOCNT(0x3000 | control);
+	assert.equal(sender.sio.uart.ctsReady, true);
+	assert.equal(receiver.sio.uart.ctsReady, true);
+
+	assert.equal(sender.sio.writeUARTData(0xa5), true);
+	sender.core.cpu.cycles = sender.sio.nextEvent;
+	sender.sio.updateTimers();
+	assert.deepEqual(Array.from(receiver.sio.uart.rxFIFO), [0xa5]);
+	assert.equal(sender.sio.uart.ctsReady, false, "a full single-byte receiver pauses CTS-gated TX");
+	assert.equal(receiver.sio.readUARTData(), 0xa5);
+	assert.equal(sender.sio.uart.ctsReady, true, "reading the byte resumes the sender");
+
+	// An unrelated normal-SIO cancellation must not discard the UART handshake.
+	sender.link.cancelNormalTransfer();
+	assert.equal(sender.link.uartReadyPeers.get(receiver.link.sessionId), true);
+	assert.equal(sender.sio.uart.ctsReady, true);
+	sender.link.disconnect();
+	receiver.link.disconnect();
+	assert.equal(network.timers.size, 0);
+	assert.equal(network.intervals.size, 0);
+});
+
+test("local UART link rejects ambiguous multi-peer sends and reports framing mismatch", async () => {
+	const network = createLocalLinkHarness();
+	const players = [0, 1, 2].map((id) =>
+		network.makeCore(id, "uart-multi-room", "rom-uart-multi")
+	);
+	for (const player of players) {
+		await player.link.connect();
+		player.sio.setMode(player.sio.SIO_UART);
+		player.sio.writeSIOCNT(0x3000 | 0x0800 | 0x0080);
+	}
+	assert.equal(
+		players[0].link.sendUARTByte(0x55, {
+			baud: players[0].sio.BAUD[0],
+			dataBits: 8,
+			parityEnabled: false,
+			oddParity: false
+		}),
+		false,
+		"UART sends are point-to-point and must not broadcast to multiple peers"
+	);
+	for (const player of players) {
+		player.link.disconnect();
+	}
+
+	const pair = createLocalLinkHarness();
+	const sender = pair.makeCore(0, "uart-framing-room", "rom-uart-framing");
+	const receiver = pair.makeCore(1, "uart-framing-room", "rom-uart-framing");
+	await sender.link.connect();
+	await receiver.link.connect();
+	sender.sio.setMode(sender.sio.SIO_UART);
+	receiver.sio.setMode(receiver.sio.SIO_UART);
+	sender.sio.writeSIOCNT(0x3000 | 0x0400 | 0x0800 | 0x0080);
+	receiver.sio.writeSIOCNT(0x3000 | 0x0800 | 0x0080 | 0x0001);
+	assert.equal(sender.sio.writeUARTData(0x44), true);
+	sender.core.cpu.cycles = sender.sio.nextEvent;
+	sender.sio.updateTimers();
+	assert.equal(receiver.sio.uart.rxFIFO.length, 0);
+	assert.equal(receiver.sio.uart.error, true);
+	assert.equal(receiver.io.registers[receiver.io.SIODATA8 >> 1], 0);
+	sender.link.disconnect();
+	receiver.link.disconnect();
+	assert.equal(pair.timers.size, 0);
+	assert.equal(pair.intervals.size, 0);
+});
+
+test("local link exchanges multiplayer words with matching ROMs and player IDs", async () => {
+	const network = createLocalLinkHarness();
+	const player1 = network.makeCore(0, "trade-room", "rom-sha256-a");
+	const player2 = network.makeCore(1, "trade-room", "rom-sha256-a");
+	await player1.link.connect();
+	await player2.link.connect();
+	assert.deepEqual(Array.from(player1.link.connectedPlayerIds()), [0, 1]);
+	assert.deepEqual(Array.from(player2.link.connectedPlayerIds()), [0, 1]);
+
+	player1.sio.setMode(player1.sio.SIO_MULTI);
+	player2.sio.setMode(player2.sio.SIO_MULTI);
+	player1.io.registers[player1.io.SIOMLT_SEND >> 1] = 0x1234;
+	player2.io.registers[player2.io.SIOMLT_SEND >> 1] = 0xabcd;
+	player2.sio.writeSIOCNT(0x4000);
+	player1.sio.writeSIOCNT(0xc080);
+
+	assert.equal(player1.sio.multiplayer.busy, 0x80);
+	assert.equal(player2.sio.multiplayer.busy, 0x80);
+	assert.equal(player1.sio.nextEvent, 500 + 31976);
+	assert.equal(player2.sio.nextEvent, 500 + 31976);
+	for (const player of [player1, player2]) {
+		player.core.cpu.cycles = player.sio.nextEvent;
+		player.sio.updateTimers();
+		assert.equal(player.sio.multiplayer.busy, 0);
+		assert.deepEqual(Array.from(player.sio.multiplayer.states), [0x1234, 0xabcd, 0xffff, 0xffff]);
+		assert.equal(player.sio.multiplayer.error, 0);
+	}
+	assert.equal(player1.sio.multiplayer.id, 0);
+	assert.equal(player2.sio.multiplayer.id, 1);
+	assert.deepEqual(player1.interrupts, [7]);
+	assert.deepEqual(player2.interrupts, [7]);
+
+	player1.link.disconnect();
+	player2.link.disconnect();
+	assert.equal(network.timers.size, 0);
+	assert.equal(network.intervals.size, 0);
+});
+
+test("local link broadcasts the authoritative multiplayer result to four player slots", async () => {
+	const network = createLocalLinkHarness();
+	const players = [0, 1, 2].map((id) =>
+		network.makeCore(id, "three-player-room", "rom-sha256-three")
+	);
+	for (const player of players) {
+		await player.link.connect();
+		player.sio.setMode(player.sio.SIO_MULTI);
+	}
+	for (const [index, player] of players.entries()) {
+		player.io.registers[player.io.SIOMLT_SEND >> 1] = 0x1111 * (index + 1);
+	}
+	players[1].sio.writeSIOCNT(0x4000);
+	players[2].sio.writeSIOCNT(0x4000);
+	players[0].sio.writeSIOCNT(0xc080);
+
+	for (const player of players) {
+		player.core.cpu.cycles = player.sio.nextEvent;
+		player.sio.updateTimers();
+		assert.equal(player.sio.multiplayer.busy, 0);
+		assert.deepEqual(
+			Array.from(player.sio.multiplayer.states),
+			[0x1111, 0x2222, 0x3333, 0xffff]
+		);
+		assert.equal(player.sio.multiplayer.error, 0);
+	}
+	for (const player of players) {
+		player.link.disconnect();
+	}
+	assert.equal(network.timers.size, 0);
+	assert.equal(network.intervals.size, 0);
+});
+
+test("local link exchanges normal 8-bit and 32-bit serial data at both baud rates", async () => {
+	for (const mode of [0, 1]) {
+		for (const baud of [0, 1]) {
+			const network = createLocalLinkHarness();
+			const master = network.makeCore(0, "normal-room-" + mode + "-" + baud, "rom-normal");
+			const slave = network.makeCore(1, "normal-room-" + mode + "-" + baud, "rom-normal");
+			await master.link.connect();
+			await slave.link.connect();
+			master.sio.setMode(mode);
+			slave.sio.setMode(mode);
+
+			const masterSend = mode === master.sio.SIO_NORMAL_8 ? 0xa5 : 0x89abcdef;
+			const slaveSend = mode === master.sio.SIO_NORMAL_8 ? 0x3c : 0x76543210;
+			if (mode === master.sio.SIO_NORMAL_8) {
+				master.io.registers[master.io.SIODATA8 >> 1] = masterSend;
+				slave.io.registers[slave.io.SIODATA8 >> 1] = slaveSend;
+			} else {
+				master.io.registers[master.io.SIODATA32_LO >> 1] = masterSend & 0xffff;
+				master.io.registers[master.io.SIODATA32_HI >> 1] = masterSend >>> 16;
+				slave.io.registers[slave.io.SIODATA32_LO >> 1] = slaveSend & 0xffff;
+				slave.io.registers[slave.io.SIODATA32_HI >> 1] = slaveSend >>> 16;
+			}
+			const control = (0x4000 | 0x0080 | (baud << 1));
+			if (baud === 0) {
+				slave.sio.writeSIOCNT(control);
+				master.sio.writeSIOCNT(control | 1);
+			} else {
+				master.sio.writeSIOCNT(control | 1);
+				slave.sio.writeSIOCNT(control);
+			}
+
+			assert.equal(master.sio.normal.busy, true);
+			assert.equal(slave.sio.normal.busy, true);
+			assert.equal(master.sio.nextEvent, 500 + (mode === master.sio.SIO_NORMAL_32 ? 32 : 8) * master.sio.NORMAL_TRANSFER_CYCLES_PER_BIT[baud]);
+			assert.equal(slave.sio.nextEvent, master.sio.nextEvent);
+			master.core.cpu.cycles = master.sio.nextEvent;
+			slave.core.cpu.cycles = slave.sio.nextEvent;
+			master.sio.updateTimers();
+			slave.sio.updateTimers();
+			assert.equal(master.sio.normal.busy, false);
+			assert.equal(slave.sio.normal.busy, false);
+			const masterReceived = mode === master.sio.SIO_NORMAL_8
+				? master.io.registers[master.io.SIODATA8 >> 1]
+				: (master.io.registers[master.io.SIODATA32_LO >> 1] | (master.io.registers[master.io.SIODATA32_HI >> 1] << 16)) >>> 0;
+			const slaveReceived = mode === slave.sio.SIO_NORMAL_8
+				? slave.io.registers[slave.io.SIODATA8 >> 1]
+				: (slave.io.registers[slave.io.SIODATA32_LO >> 1] | (slave.io.registers[slave.io.SIODATA32_HI >> 1] << 16)) >>> 0;
+			assert.equal(masterReceived, slaveSend >>> 0, `master receive mode=${mode} baud=${baud}`);
+			assert.equal(slaveReceived, masterSend >>> 0, `slave receive mode=${mode} baud=${baud}`);
+			assert.deepEqual(master.interrupts, [7]);
+			assert.deepEqual(slave.interrupts, [7]);
+			master.link.disconnect();
+			slave.link.disconnect();
+			assert.equal(network.timers.size, 0);
+			assert.equal(network.intervals.size, 0);
+		}
+	}
+});
+
+test("normal SIO link cancellation clears both sides and timeout completes a missing peer", async () => {
+	const network = createLocalLinkHarness();
+	const master = network.makeCore(0, "normal-edge-room", "rom-normal-edge");
+	const slave = network.makeCore(1, "normal-edge-room", "rom-normal-edge");
+	await master.link.connect();
+	await slave.link.connect();
+	master.sio.setMode(master.sio.SIO_NORMAL_8);
+	slave.sio.setMode(slave.sio.SIO_NORMAL_8);
+	master.io.registers[master.io.SIODATA8 >> 1] = 0x12;
+	slave.io.registers[slave.io.SIODATA8 >> 1] = 0x34;
+	slave.sio.writeSIOCNT(0x4000 | 0x80);
+	master.sio.writeSIOCNT(0x4000 | 0x80 | 1);
+	assert.ok(master.link.pendingNormalRound);
+	assert.ok(slave.link.pendingNormalRound);
+
+	master.sio.setMode(master.sio.SIO_GPIO);
+	assert.equal(master.link.pendingNormalRound, null);
+	assert.equal(slave.link.pendingNormalRound, null);
+	assert.equal(master.sio.normal.busy, false);
+	assert.equal(slave.sio.normal.busy, false);
+
+	master.sio.setMode(master.sio.SIO_NORMAL_8);
+	master.sio.writeSIOCNT(0x4000 | 0x80 | 1);
+	assert.ok(master.link.pendingNormalRound);
+	master.core.cpu.cycles = master.sio.nextEvent;
+	master.sio.updateTimers();
+	assert.equal(master.sio.normal.busy, true, "master waits for its transfer timeout");
+	const round = master.link.pendingNormalRound;
+	const timeout = network.timers.get(round.timeoutId);
+	assert.equal(typeof timeout, "function");
+	timeout();
+	assert.equal(master.sio.normal.busy, false);
+	assert.equal(master.io.registers[master.io.SIODATA8 >> 1], 0xff);
+	assert.deepEqual(master.interrupts, [7]);
+
+	master.link.disconnect();
+	slave.link.disconnect();
+	assert.equal(network.timers.size, 0);
+	assert.equal(network.intervals.size, 0);
+});
+
+test("a connected room with no compatible normal peer keeps standalone transfer timing", async () => {
+	const network = createLocalLinkHarness();
+	const player = network.makeCore(0, "normal-solo-room", "rom-normal-solo");
+	await player.link.connect();
+	player.sio.setMode(player.sio.SIO_NORMAL_8);
+	player.io.registers[player.io.SIODATA8 >> 1] = 0x5a;
+	player.sio.writeSIOCNT(0x4001 | 0x0080);
+	assert.equal(player.link.pendingNormalRound, null);
+	assert.equal(player.sio.nextEvent, 500 + 8 * 64);
+	player.core.cpu.cycles = player.sio.nextEvent;
+	player.sio.updateTimers();
+	assert.equal(player.io.registers[player.io.SIODATA8 >> 1], 0xff);
+	assert.equal(player.sio.normal.busy, false);
+	player.link.disconnect();
+	assert.equal(network.timers.size, 0);
+	assert.equal(network.intervals.size, 0);
+});
+
+test("normal link ignores peers currently using a different SIO mode", async () => {
+	const network = createLocalLinkHarness();
+	const sender = network.makeCore(0, "normal-mode-room", "rom-normal-mode");
+	const otherMode = network.makeCore(1, "normal-mode-room", "rom-normal-mode");
+	await sender.link.connect();
+	await otherMode.link.connect();
+	sender.sio.setMode(sender.sio.SIO_NORMAL_8);
+	otherMode.sio.setMode(otherMode.sio.SIO_NORMAL_32);
+	sender.io.registers[sender.io.SIODATA8 >> 1] = 0x5a;
+	sender.sio.writeSIOCNT(0x4001 | 0x0080);
+	assert.equal(sender.link.pendingNormalRound, null);
+	assert.equal(sender.sio.nextEvent, 500 + 8 * 64);
+	sender.core.cpu.cycles = sender.sio.nextEvent;
+	sender.sio.updateTimers();
+	assert.equal(sender.io.registers[sender.io.SIODATA8 >> 1], 0xff);
+	sender.link.disconnect();
+	otherMode.link.disconnect();
+	assert.equal(network.timers.size, 0);
+	assert.equal(network.intervals.size, 0);
+});
+
+test("changing SIO mode cancels its link round and permits a later transfer", async () => {
+	const network = createLocalLinkHarness();
+	const master = network.makeCore(0, "cancel-room", "rom-sha256-cancel");
+	const slave = network.makeCore(1, "cancel-room", "rom-sha256-cancel");
+	await master.link.connect();
+	await slave.link.connect();
+	master.sio.setMode(master.sio.SIO_MULTI);
+	slave.sio.setMode(slave.sio.SIO_MULTI);
+	slave.sio.writeSIOCNT(0x4000);
+	master.sio.writeSIOCNT(0xc080);
+	assert.ok(master.link.pendingRound);
+	assert.ok(slave.link.pendingRound);
+	assert.equal(slave.sio.multiplayer.busy, 0x80);
+
+	master.sio.setMode(master.sio.SIO_GPIO);
+	assert.equal(master.link.pendingRound, null);
+	assert.equal(slave.link.pendingRound, null);
+	assert.equal(master.sio.multiplayer.busy, 0);
+	assert.equal(slave.sio.multiplayer.busy, 0);
+	assert.equal(slave.sio.multiplayer.error, 0x0040);
+
+	master.sio.setMode(master.sio.SIO_MULTI);
+	master.io.registers[master.io.SIOMLT_SEND >> 1] = 0x1234;
+	slave.io.registers[slave.io.SIOMLT_SEND >> 1] = 0xabcd;
+	master.sio.writeSIOCNT(0xc080);
+	assert.ok(master.link.pendingRound);
+	assert.ok(slave.link.pendingRound);
+	master.core.cpu.cycles = master.sio.nextEvent;
+	slave.core.cpu.cycles = slave.sio.nextEvent;
+	master.sio.updateTimers();
+	slave.sio.updateTimers();
+	assert.equal(master.sio.multiplayer.busy, 0);
+	assert.equal(slave.sio.multiplayer.busy, 0);
+	assert.deepEqual(Array.from(slave.sio.multiplayer.states), [0x1234, 0xabcd, 0xffff, 0xffff]);
+
+	master.link.disconnect();
+	slave.link.disconnect();
+	assert.equal(network.timers.size, 0);
+	assert.equal(network.intervals.size, 0);
+});
+
+test("local link rejects different ROMs and falls back to standalone SIO", async () => {
+	const network = createLocalLinkHarness();
+	const player1 = network.makeCore(0, "mismatch-room", "rom-a");
+	const player2 = network.makeCore(1, "mismatch-room", "rom-b");
+	await player1.link.connect();
+	await player2.link.connect();
+	assert.equal(player1.link.peers.size, 0);
+	assert.equal(player2.link.peers.size, 0);
+	assert.match(player1.link.status, /ROM 不匹配/);
+
+	player1.sio.setMode(player1.sio.SIO_MULTI);
+	player1.io.registers[player1.io.SIOMLT_SEND >> 1] = 0x55aa;
+	player1.sio.writeSIOCNT(0x0080);
+	assert.equal(player1.sio.nextEvent, 500 + 31976);
+	player1.core.cpu.cycles = player1.sio.nextEvent;
+	player1.sio.updateTimers();
+	assert.equal(player1.sio.multiplayer.busy, 0);
+	assert.deepEqual(Array.from(player1.sio.multiplayer.states), [0x55aa, 0xffff, 0xffff, 0xffff]);
+	assert.equal(player1.sio.multiplayer.error, 0x0040);
+
+	player2.link.disconnect();
+	assert.equal(player1.link.incompatiblePeers.size, 0);
+	player1.link.disconnect();
+});
+
+test("local link detects player ID conflicts and cannot start a transfer", async () => {
+	const network = createLocalLinkHarness();
+	const first = network.makeCore(0, "conflict-room", "rom-a");
+	const second = network.makeCore(0, "conflict-room", "rom-a");
+	await first.link.connect();
+	await second.link.connect();
+	assert.notEqual(first.link.conflicts.size, 0);
+	assert.notEqual(second.link.conflicts.size, 0);
+	assert.match(first.link.status, /编号冲突/);
+
+	first.sio.setMode(first.sio.SIO_MULTI);
+	first.sio.writeSIOCNT(0x0080);
+	assert.equal(first.sio.nextEvent, 500 + 31976);
+	first.link.disconnect();
+	second.link.disconnect();
 });
 
 test("standalone multiplayer SIO reports missing peers after transfer", () => {
@@ -4931,6 +5768,42 @@ test("SIO save states preserve an in-flight transfer deadline and send word", ()
 	assert.equal(restored.nextEvent, sio.nextEvent);
 	assert.equal(restored.multiplayer.busy, 0x80);
 	assert.equal(restored.multiplayer.send, 0x4567);
+});
+
+test("normal SIO save states retain the in-flight transfer word and clock mode", () => {
+	const sio = new SIO();
+	const io = {
+		SIODATA32_LO: 0x120,
+		SIODATA32_HI: 0x122,
+		SIOCNT: 0x128,
+		registers: new Uint16Array(0x200)
+	};
+	sio.core = {
+		cpu: { cycles: 200 },
+		io,
+		irq: { pollNextEvent() {} },
+		INFO() {},
+		STUB(message) { throw new Error(message); }
+	};
+	sio.clear();
+	sio.setMode(sio.SIO_NORMAL_32);
+	io.registers[io.SIODATA32_LO >> 1] = 0xcdef;
+	io.registers[io.SIODATA32_HI >> 1] = 0x89ab;
+	sio.writeSIOCNT(0x4083);
+
+	const snapshot = sio.freeze();
+	assert.equal(snapshot.normal.busy, true);
+	assert.equal(snapshot.normal.irq, true);
+	assert.equal(snapshot.normal.mode, sio.SIO_NORMAL_32);
+	assert.equal(snapshot.normal.baud, 1);
+	assert.equal(snapshot.normal.internalClock, true);
+	assert.equal(snapshot.normal.send, 0x89abcdef);
+	const restored = new SIO();
+	restored.core = sio.core;
+	restored.defrost(snapshot);
+	assert.equal(restored.normal.send, 0x89abcdef);
+	assert.equal(restored.normal.internalClock, true);
+	assert.equal(restored.nextEvent, sio.nextEvent);
 });
 
 test("normal 8-bit SIO completes an internal-clock transfer and requests IRQ", () => {
@@ -5207,6 +6080,237 @@ test("SOUNDCNT_L routes PSG channels and scales each stereo side independently",
 	assert.equal(audio.masterVolumeLeft, 0);
 	assert.equal(audio.buffers[0][0], 0);
 	assert.equal(audio.buffers[1][0], 1);
+});
+
+test("audio skips unrouted PSG mixing without changing Direct Sound output", () => {
+	const audio = Object.create(Audio.prototype);
+	let psgReads = 0;
+	Object.assign(audio, {
+		SOUND_MAX: 0x400,
+		FIFO_MAX: 0x200,
+		masterVolume: 1,
+		enabledLeft: 0,
+		enabledRight: 0,
+		enableChannelA: true,
+		enableChannelB: false,
+		fifoASample: 0.5,
+		fifoBSample: 0,
+		ratioChannelA: 1,
+		ratioChannelB: 1,
+		enableLeftChannelA: true,
+		enableRightChannelA: false,
+		enableLeftChannelB: false,
+		enableRightChannelB: false,
+		buffers: [new Float32Array(1), new Float32Array(1)],
+		samplePointer: 0,
+		sampleMask: 0
+	});
+	Object.defineProperties(audio, {
+		squareChannels: {
+			get() {
+				++psgReads;
+				return [{ playing: true, sample: 1 }, { playing: true, sample: -1 }];
+			}
+		},
+		playingChannel3: {
+			get() {
+				++psgReads;
+				return true;
+			}
+		},
+		playingChannel4: {
+			get() {
+				++psgReads;
+				return true;
+			}
+		},
+		soundRatio: {
+			get() {
+				++psgReads;
+				return 1;
+			}
+		},
+		PSG_MAX: {
+			get() {
+				++psgReads;
+				return 0x80;
+			}
+		},
+		masterVolumeLeft: {
+			get() {
+				++psgReads;
+				return 7;
+			}
+		},
+		masterVolumeRight: {
+			get() {
+				++psgReads;
+				return 7;
+			}
+		}
+	});
+
+	audio.sample();
+	assert.equal(audio.buffers[0][0], 0.25);
+	assert.equal(audio.buffers[1][0], 0);
+	assert.equal(psgReads, 0);
+});
+
+test("audio mixer clamps stereo output and preserves NaN and negative zero", () => {
+	const audio = Object.create(Audio.prototype);
+	Object.assign(audio, {
+		SOUND_MAX: 1,
+		FIFO_MAX: 2,
+		PSG_MAX: 1,
+		masterVolume: 1,
+		masterVolumeLeft: 0,
+		masterVolumeRight: 0,
+		soundRatio: 1,
+		squareChannels: [{ playing: false }, { playing: false }],
+		playingChannel3: false,
+		playingChannel4: false,
+		enableChannelA: true,
+		enableChannelB: true,
+		fifoASample: 1,
+		fifoBSample: -1,
+		ratioChannelA: 1,
+		ratioChannelB: 1,
+		enableLeftChannelA: true,
+		enableRightChannelA: false,
+		enableLeftChannelB: false,
+		enableRightChannelB: true,
+		buffers: [new Float32Array(1), new Float32Array(1)],
+		samplePointer: 0,
+		sampleMask: 0
+	});
+
+	audio.sample();
+	assert.equal(audio.buffers[0][0], 1);
+	assert.equal(audio.buffers[1][0], -1);
+
+	audio.fifoASample = NaN;
+	audio.fifoBSample = 0;
+	audio.sample();
+	assert.ok(Number.isNaN(audio.buffers[0][0]));
+	assert.equal(audio.buffers[1][0], 0);
+
+	audio.enableChannelA = false;
+	audio.enableChannelB = false;
+	audio.masterVolume = -0;
+	audio.sample();
+	assert.equal(1 / audio.buffers[0][0], -Infinity);
+	assert.equal(1 / audio.buffers[1][0], -Infinity);
+});
+
+test("audio sampling skips an unused mix when no host output buffers exist", () => {
+	const audio = Object.create(Audio.prototype);
+	Object.assign(audio, {
+		buffers: null,
+		samplePointer: 5,
+		sampleMask: 7
+	});
+
+	assert.doesNotThrow(() => audio.sample());
+	assert.equal(audio.samplePointer, 6);
+});
+
+test("muted audio advances the sample ring without mixing", () => {
+	const audio = Object.create(Audio.prototype);
+	Object.assign(audio, {
+		buffers: [new Float32Array(8), new Float32Array(8)],
+		_masterEnable: false,
+		samplePointer: 5,
+		sampleMask: 7
+	});
+
+	assert.doesNotThrow(() => audio.sample());
+	assert.equal(audio.samplePointer, 6);
+});
+
+test("muted audio skips catch-up mixes and advances channel clocks", () => {
+	const audio = Object.create(Audio.prototype);
+	Object.assign(audio, {
+		buffers: [new Float32Array(8), new Float32Array(8)],
+		_masterEnable: false,
+		samplePointer: 5,
+		sampleMask: 7,
+		sampleInterval: 16,
+		nextSample: 0,
+		nextEvent: 0,
+		enabled: true,
+		cpu: { cycles: 4096 },
+		squareChannels: [{ playing: false }, { playing: false }],
+		playingChannel3: true,
+		channel3Next: 0,
+		channel3Interval: 1024,
+		channel3Write: true,
+		channel3Bank: 0,
+		channel3Dimension: 0,
+		channel3Pointer: 0,
+		channel3Timed: false,
+		waveData: new Uint8Array(32),
+		playingChannel4: false,
+		sample() { throw new Error("muted samples must not be mixed"); }
+	});
+
+	audio.updateTimers();
+	assert.equal(audio.samplePointer, 6, "257 muted sample slots preserve ring position");
+	assert.equal(audio.nextSample, 4112);
+	assert.equal(audio.channel3Pointer, 5, "wave channel events continue during mute");
+	assert.equal(audio.channel3Next, 5120);
+});
+
+test("ScriptProcessor audio resumes at the live ring position after mute", () => {
+	const audio = Object.create(Audio.prototype);
+	Object.assign(audio, {
+		_masterEnable: false,
+		workletNode: null,
+		samplePointer: 73,
+		outputPointer: 12
+	});
+
+	audio.masterEnable = true;
+	assert.equal(audio.outputPointer, 73);
+
+	audio.samplePointer = 121;
+	audio.outputPointer = 80;
+	audio.masterEnable = false;
+	assert.equal(audio.outputPointer, 121);
+});
+
+test("audio without output buffers skips sample slots but keeps clocks aligned", () => {
+	const audio = Object.create(Audio.prototype);
+	let mixedSamples = 0;
+	Object.assign(audio, {
+		buffers: null,
+		samplePointer: 5,
+		sampleMask: 7,
+		sampleInterval: 16,
+		nextSample: 0,
+		nextEvent: 0,
+		enabled: true,
+		cpu: { cycles: 4096 },
+		squareChannels: [{ playing: false }, { playing: false }],
+		playingChannel3: true,
+		channel3Next: 0,
+		channel3Interval: 1024,
+		channel3Write: true,
+		channel3Bank: 0,
+		channel3Dimension: 0,
+		channel3Pointer: 0,
+		channel3Timed: false,
+		waveData: new Uint8Array(32),
+		playingChannel4: false,
+		core: { irq: { pollNextEvent() {} } },
+		sample() { ++mixedSamples; }
+	});
+
+	audio.updateTimers();
+	assert.equal(mixedSamples, 0, "there is no output consumer to mix samples for");
+	assert.equal(audio.samplePointer, 6, "257 skipped slots wrap through the eight-slot ring");
+	assert.equal(audio.nextSample, 4112);
+	assert.equal(audio.channel3Pointer, 5, "wave channel events still catch up individually");
+	assert.equal(audio.channel3Next, 5120);
 });
 
 test("PSG routing does not trigger square or noise channels", () => {
@@ -5735,6 +6839,9 @@ test("audio timer catch-up handles a long DMA stall without recursion", () => {
 	const audio = Object.create(Audio.prototype);
 	Object.assign(audio, {
 		enabled: true,
+		buffers: [new Float32Array(1), new Float32Array(1)],
+		samplePointer: 0,
+		sampleMask: 0,
 		cpu: { cycles: 655360 },
 		nextEvent: Infinity,
 		nextSample: 0,
@@ -6319,6 +7426,76 @@ test("VBlank DMA uses the PPU trigger time when catching up missed frames", () =
 	assert.equal(mmu.cpu.cycles, 500000);
 });
 
+test("DMA3 display capture repeats from VCOUNT 2 through 161 then disables", () => {
+	const mmu = new MMU();
+	const ram = new MemoryBlock(0x40000, 9);
+	const vram = new MemoryBlock(0x18000, 8);
+	const io = { registers: new Uint16Array(mmu.SIZE_IO >> 1) };
+	const video = { VERTICAL_PIXELS: 160, vcount: 2 };
+	const dma = {
+		enable: true,
+		doIrq: false,
+		repeat: true,
+		timing: mmu.DMA_TIMING_CUSTOM,
+		width: 2,
+		count: 2,
+		nextCount: 2,
+		nextSource: mmu.BASE_WORKING_RAM,
+		nextDest: mmu.BASE_VRAM,
+		srcControl: mmu.DMA_INCREMENT,
+		dstControl: mmu.DMA_INCREMENT,
+		busyUntil: 0
+	};
+	mmu.cpu = { cycles: 1000, irq: { dma: [null, null, null, dma] } };
+	mmu.core = {
+		video,
+		WARN(message) { assert.fail(message); }
+	};
+	mmu.memory = [];
+	mmu.memory[mmu.REGION_WORKING_RAM] = ram;
+	mmu.memory[mmu.REGION_VRAM] = vram;
+	mmu.memory[mmu.REGION_IO] = io;
+	mmu.waitstates = mmu.WAITSTATES;
+	mmu.waitstatesSeq = mmu.WAITSTATES_SEQ;
+	mmu.waitstates32 = mmu.WAITSTATES_32;
+	mmu.waitstatesSeq32 = mmu.WAITSTATES_SEQ_32;
+	mmu.DMA_REGISTER = [0, 1, 2, 0xde >> 1];
+	io.registers[0xde >> 1] = 0x8000;
+	ram.store16(0, 0x1234);
+	ram.store16(2, 0x5678);
+
+	mmu.runDisplayStartDma(1000, 1);
+	assert.equal(vram.loadU16(0), 0, "capture stays idle before VCOUNT 2");
+	mmu.runDisplayStartDma(1000, 2);
+	assert.equal(vram.loadU16(0), 0x1234);
+	assert.equal(vram.loadU16(2), 0x5678);
+	assert.equal(dma.enable, true);
+	assert.equal(dma.nextSource, mmu.BASE_WORKING_RAM + 4);
+	assert.equal(dma.nextDest, mmu.BASE_VRAM + 4);
+
+	ram.store16(4, 0x9abc);
+	ram.store16(6, 0xdef0);
+	video.vcount = 3;
+	mmu.runDisplayStartDma(dma.busyUntil + 1, 3);
+	assert.equal(vram.loadU16(4), 0x9abc);
+	assert.equal(vram.loadU16(6), 0xdef0);
+	assert.equal(dma.enable, true);
+
+	ram.store16(8, 0x1357);
+	ram.store16(10, 0x2468);
+	video.vcount = 161;
+	mmu.runDisplayStartDma(dma.busyUntil + 1, 161);
+	assert.equal(vram.loadU16(8), 0x1357);
+	assert.equal(vram.loadU16(10), 0x2468);
+	assert.equal(dma.enable, false);
+	assert.equal(io.registers[0xde >> 1] & 0x8000, 0);
+
+	ram.store16(12, 0xffff);
+	video.vcount = 162;
+	mmu.runDisplayStartDma(dma.busyUntil + 1, 162);
+	assert.equal(vram.loadU16(12), 0, "capture stops after VCOUNT 161");
+});
+
 test("RAM-to-VRAM DMA preserves little-endian transfer values", () => {
 	const mmu = new MMU();
 	const ram = new MemoryBlock(0x40000, 9);
@@ -6784,6 +7961,12 @@ test("SOUNDBIAS writes reach audio and select the documented sample rate", () =>
 	assert.deepEqual(writes, [0xc3fe]);
 	assert.equal(io.loadU16(io.SOUNDBIAS), 0xc3fe);
 
+	io.registers[io.SOUNDBIAS >> 1] = 0x0200;
+	io.store8(io.SOUNDBIAS | 1, 0xc0);
+	io.store8(io.SOUNDBIAS, 0x45);
+	assert.deepEqual(writes, [0xc3fe, 0xc000, 0xc044]);
+	assert.equal(io.loadU16(io.SOUNDBIAS), 0xc044);
+
 	const audio = Object.create(Audio.prototype);
 	const polls = [];
 	Object.assign(audio, {
@@ -6807,6 +7990,64 @@ test("SOUNDBIAS writes reach audio and select the documented sample rate", () =>
 	assert.equal(audio.nextSample, 1088);
 	assert.equal(audio.updateCount, 2);
 	assert.equal(polls.length, 1);
+});
+
+test("byte writes to window and green-swap registers use their 16-bit masks", () => {
+	const greenSwap = [];
+	const windowWrites = [];
+	const io = Object.create(IO.prototype);
+	Object.assign(io, {
+		GREENSWP: 0x002,
+		WININ: 0x048,
+		WINOUT: 0x04a,
+		registers: new Uint16Array(0x200),
+		video: {
+			renderPath: {
+				writeGreenSwap(value) { greenSwap.push(value); },
+				writeWinIn(value) { windowWrites.push(["in", value]); },
+				writeWinOut(value) { windowWrites.push(["out", value]); }
+			}
+		},
+		core: { STUB(message) { throw new Error(message); } }
+	});
+
+	io.registers[io.WININ >> 1] = 0xffff;
+	io.registers[io.WINOUT >> 1] = 0xffff;
+	io.store8(io.WININ, 0xff);
+	io.store8(io.WINOUT | 1, 0xff);
+	io.store8(io.GREENSWP | 1, 0xff);
+	io.store8(io.GREENSWP, 1);
+
+	assert.deepEqual(windowWrites, [["in", 0x3f3f], ["out", 0x3f3f]]);
+	assert.deepEqual(greenSwap, [0, 1]);
+	assert.equal(io.loadU16(io.WININ), 0x3f3f);
+	assert.equal(io.loadU16(io.WINOUT), 0x3f3f);
+	assert.equal(io.loadU16(io.GREENSWP), 1);
+});
+
+test("implemented MMIO byte writes do not produce false unimplemented diagnostics", () => {
+	const writes = [];
+	const stubs = [];
+	const io = Object.create(IO.prototype);
+	Object.assign(io, {
+		DISPCNT: 0x000,
+		registers: new Uint16Array(0x200),
+		video: {
+			renderPath: {
+				writeDisplayControl(value) { writes.push(value); }
+			}
+		},
+		core: { STUB(message) { stubs.push(message); } }
+	});
+
+	io.store8(io.DISPCNT | 1, 0x08);
+
+	assert.deepEqual(writes, [0x0800]);
+	assert.equal(io.loadU16(io.DISPCNT), 0x0800);
+	assert.deepEqual(stubs, []);
+
+	io.store8(0x1f0, 0x12);
+	assert.deepEqual(stubs, ["Unimplemented I/O register write: 1f0"]);
 });
 
 test("audio save-state restore follows the restored SOUNDBIAS register", () => {
@@ -7335,6 +8576,30 @@ test("KEYINPUT reads sampled pad state without polling in the CPU hot path", () 
 	assert.equal(io.loadU16(io.KEYINPUT), sampledInput);
 	assert.equal(io.loadU16(io.KEYINPUT), sampledInput);
 	assert.equal(polls, 0);
+});
+
+test("unused I/O reads return zero while other unmapped reads keep open bus", () => {
+	const warnings = [];
+	const io = new IO();
+	io.registers = new Uint16Array(0x200).fill(0x1234);
+	io.core = {
+		WARN(message) { warnings.push(message); },
+		mmu: { badMemory: { loadU16() { return 0x5a5a; } } }
+	};
+
+	for (const address of [
+		0x066, 0x06a, 0x06e, 0x076, 0x07a, 0x07e, 0x086, 0x08a,
+		0x136, 0x142, 0x15a, 0x206, 0x302
+	]) {
+		assert.equal(
+			io.loadU16(address),
+			0,
+			`unused I/O read at 0x${address.toString(16)}`
+		);
+	}
+	assert.equal(io.loadU8(0x067), 0);
+	assert.equal(io.loadU16(0x0aa), 0x5a5a);
+	assert.deepEqual(warnings, ["Bad I/O register read: 0xaa"]);
 });
 
 test("gamepad input is sampled once before each emulated frame", () => {
@@ -7888,6 +9153,75 @@ test("gamepad remapping captures a pressed button and a left-stick direction", (
 			delete context.navigator;
 		} else {
 			context.navigator = previousNavigator;
+		}
+	}
+});
+
+test("gamepad remapping captures and uses axes beyond the standard four", () => {
+	const previousNavigator = context.navigator;
+	const previousWindow = context.window;
+	const storedValues = {};
+	const axes = [0, 0, 0, 0, 0, 0];
+	const pad = {
+		index: 0,
+		connected: true,
+		mapping: "",
+		buttons: [],
+		axes
+	};
+	context.window = {
+		localStorage: {
+			getItem(key) { return storedValues[key] || null; },
+			setItem(key, value) { storedValues[key] = value; }
+		}
+	};
+	context.navigator = { getGamepads() { return [pad]; } };
+
+	try {
+		const keypad = new Keypad();
+		assert.equal(keypad.isValidGamepadMapping({
+			type: "axis", index: 15, direction: 1
+		}), true);
+		assert.equal(keypad.isValidGamepadMapping({
+			type: "axis", index: 16, direction: 1
+		}), false);
+		assert.equal(keypad.initGamepadRemap("B"), true);
+		keypad.pollGamepads();
+		axes[5] = -0.9;
+		keypad.pollGamepads();
+
+		assert.equal(keypad.gamepadMappings.B.type, "axis");
+		assert.equal(keypad.gamepadMappings.B.index, 5);
+		assert.equal(keypad.gamepadMappings.B.direction, -1);
+		assert.equal(keypad.gamepadManualMappings.B, true);
+		assert.equal(keypad.remappingGamepadId, "");
+		assert.notEqual(keypad.currentDown & (1 << keypad.B), 0);
+		const persistedMappings = JSON.parse(
+			storedValues[keypad.mappingStorageKey]
+		);
+		assert.deepEqual(persistedMappings.gamepad.B, {
+			type: "axis", index: 5, direction: -1
+		});
+		const restored = new Keypad();
+		assert.equal(restored.gamepadMappings.B.index, 5);
+		assert.equal(restored.gamepadManualMappings.B, true);
+
+		axes[5] = 0;
+		keypad.pollGamepads();
+		assert.notEqual(keypad.currentDown & (1 << keypad.B), 0);
+		axes[5] = -0.9;
+		keypad.pollGamepads();
+		assert.equal(keypad.currentDown & (1 << keypad.B), 0);
+	} finally {
+		if (previousNavigator === undefined) {
+			delete context.navigator;
+		} else {
+			context.navigator = previousNavigator;
+		}
+		if (previousWindow === undefined) {
+			delete context.window;
+		} else {
+			context.window = previousWindow;
 		}
 	}
 });
@@ -8724,6 +10058,8 @@ test("odd halfword reads use ARM7 rotation and signed-byte behavior", () => {
 	io.registers = new Uint16Array(mmu.SIZE_IO >> 1);
 	io.registers[io.POSTFLG >> 1] = 0x8011;
 	io.video = { readDisplayStat() { return 0x2211; }, vcount: 0x4433 };
+	assert.equal(io.loadU8(io.VCOUNT), 0x33);
+	assert.equal(io.loadU8(io.VCOUNT + 1), 0x44);
 	new Uint8Array(bios.buffer).set([0x11, 0x80], 0x100);
 	new Uint8Array(ram.buffer).set([0x11, 0x80], 0x100);
 	palette.store16(0x100, 0x8011);
@@ -11065,6 +12401,83 @@ test("RTC encodes every hour correctly in 12-hour and 24-hour modes", () => {
 	}
 });
 
+test("RTC GPIO reads the complete date-time command least-significant bit first", () => {
+	const drivenPins = [];
+	const rtc = new RTC({ outputPins(pins) { drivenPins.push(pins); } });
+	const expected = [0x24, 0x12, 0x31, 0x02, 0x81, 0x59, 0x58];
+	rtc.direction = 2;
+	rtc.updateClock = function () { this.time = expected.slice(); };
+
+	function clockInputBit(bit) {
+		rtc.setPins(4 | ((bit & 1) << 1));
+		rtc.setPins(5 | ((bit & 1) << 1));
+	}
+	function sendByte(value) {
+		for (let bit = 0; bit < 8; ++bit) {
+			clockInputBit(value >> bit);
+		}
+	}
+
+	rtc.setPins(1);
+	rtc.setPins(5);
+	sendByte(0xa6); // Date/time read command.
+	assert.equal(rtc.command, 2);
+	assert.equal(rtc.bytesRemaining, 7);
+
+	const received = [];
+	for (let byte = 0; byte < 7; ++byte) {
+		let value = 0;
+		for (let bit = 0; bit < 8; ++bit) {
+			rtc.setPins(4);
+			rtc.setPins(5);
+			value |= ((drivenPins.at(-1) >> 1) & 1) << bit;
+		}
+		received.push(value);
+	}
+
+	assert.deepEqual(received, expected);
+	assert.equal(rtc.command, -1);
+	assert.equal(rtc.bytesRemaining, 0);
+});
+
+test("RTC state snapshots resume an in-flight serial read exactly", () => {
+	const rtc = new RTC({});
+	rtc.pins = 5;
+	rtc.direction = 7;
+	rtc.transferStep = 2;
+	rtc.reading = 0x80;
+	rtc.bitsRead = 4;
+	rtc.bits = 0xa5;
+	rtc.command = 2;
+	rtc.bytesRemaining = 5;
+	rtc.control = 0x6a;
+	rtc.time = [0x24, 0x12, 0x31, 0x02, 0x81, 0x59, 0x58];
+	const snapshot = rtc.freeze();
+
+	rtc.pins = 0;
+	rtc.transferStep = 0;
+	rtc.bitsRead = 0;
+	rtc.command = -1;
+	rtc.bytesRemaining = 0;
+	rtc.time.fill(0);
+
+	assert.equal(rtc.defrost(snapshot), true);
+	assert.deepEqual(Array.from(rtc.time), [0x24, 0x12, 0x31, 0x02, 0x81, 0x59, 0x58]);
+	assert.equal(rtc.pins, 5);
+	assert.equal(rtc.direction, 7);
+	assert.equal(rtc.transferStep, 2);
+	assert.equal(rtc.reading, 0x80);
+	assert.equal(rtc.bitsRead, 4);
+	assert.equal(rtc.bits, 0xa5);
+	assert.equal(rtc.command, 2);
+	assert.equal(rtc.bytesRemaining, 5);
+	assert.equal(rtc.control, 0x6a);
+
+	const invalid = { ...snapshot, time: [0, 1] };
+	assert.equal(rtc.defrost(invalid), false);
+	assert.equal(rtc.command, 2, "invalid state data leaves the RTC unchanged");
+});
+
 test("RTC control writes preserve the documented writable bits", () => {
 	const rtc = new RTC({});
 	rtc.command = 4;
@@ -11126,6 +12539,61 @@ test("GPIO readback keeps direction and control registers independent", () => {
 	assert.equal(rom.view.getUint16(0xc6, true), 7);
 	gpio.store16(0xc6, 1);
 	assert.equal(rom.view.getUint16(0xc6, true), 1);
+});
+
+test("cartridge GPIO snapshots preserve gyro progress and ROM register latches", () => {
+	const { gpio, rom } = makeCartridgeGPIO("RZWJ");
+	gpio.readWrite = 1;
+	gpio.direction = 0x0b;
+	gpio.device.pins = 9;
+	gpio.device.sample = 0x9e3;
+	gpio.device.clockCount = 8;
+	rom.view.setUint16(0xc4, 9, true);
+	rom.view.setUint16(0xc6, 0x0b, true);
+	rom.view.setUint16(0xc8, 1, true);
+	const snapshot = gpio.freeze();
+
+	gpio.device.pins = 0;
+	gpio.device.sample = 0x6c0;
+	gpio.device.clockCount = 0;
+	rom.view.setUint16(0xc4, 0, true);
+	rom.view.setUint16(0xc6, 0, true);
+	rom.view.setUint16(0xc8, 0, true);
+
+	assert.equal(gpio.defrost(snapshot), true);
+	assert.equal(gpio.readWrite, 1);
+	assert.equal(gpio.direction, 0x0b);
+	assert.equal(gpio.device.pins, 9);
+	assert.equal(gpio.device.sample, 0x9e3);
+	assert.equal(gpio.device.clockCount, 8);
+	assert.deepEqual(
+		[0xc4, 0xc6, 0xc8].map((offset) => rom.view.getUint16(offset, true)),
+		[9, 0x0b, 1]
+	);
+});
+
+test("Boktai GPIO snapshots retain light sensor calibration and pulse phase", () => {
+	const { gpio } = makeCartridgeGPIO("U3IE", { cartridgeLightLevel: 84 });
+	const sensor = gpio.device.lightSensor;
+	sensor.pins = 3;
+	sensor.direction = 0x0b;
+	sensor.counter = 37;
+	sensor.edge = true;
+	sensor.sample = 0x56;
+	const snapshot = gpio.freeze();
+
+	sensor.counter = 0;
+	sensor.edge = false;
+	sensor.sample = 0xff;
+	sensor.setLightLevel(0);
+
+	assert.equal(gpio.defrost(snapshot), true);
+	assert.equal(sensor.pins, 3);
+	assert.equal(sensor.direction, 0x0b);
+	assert.equal(sensor.counter, 37);
+	assert.equal(sensor.edge, true);
+	assert.equal(sensor.sample, 0x56);
+	assert.equal(sensor.lightLevel, 84);
 });
 
 function makeCartridgeGPIO(code, core = {}) {
@@ -11263,6 +12731,35 @@ test("GPIO rumble requires an output pin and resets safely when released", async
 	await Promise.resolve();
 });
 
+test("GPIO state restore stops old haptics without replaying them immediately", () => {
+	const calls = [];
+	const actuator = {
+		playEffect() {
+			calls.push("play");
+			return Promise.resolve();
+		},
+		reset() {
+			calls.push("reset");
+			return Promise.resolve();
+		}
+	};
+	const { gpio } = makeCartridgeGPIO("V49E", {
+		keypad: { gamepads: [{ connected: true, vibrationActuator: actuator }] }
+	});
+	gpio.store16(0xc6, 8);
+	gpio.store16(0xc4, 8);
+	assert.deepEqual(calls, ["play"]);
+	const snapshot = gpio.freeze();
+
+	assert.equal(gpio.defrost(snapshot), true);
+	assert.deepEqual(calls, ["play", "reset"]);
+	assert.equal(gpio.device.rumbleActive, false);
+
+	gpio.device.lastRumbleAt = -Infinity;
+	gpio.store16(0xc4, 8);
+	assert.deepEqual(calls, ["play", "reset", "play"]);
+});
+
 test("GPIO reset contains unsupported rumble actuator failures", () => {
 	let attempts = 0;
 	const { gpio } = makeCartridgeGPIO("RZWJ", {
@@ -11301,18 +12798,36 @@ test("tilt cartridge commands sample the gamepad without touching save storage",
 	};
 	const mmu = saveMemoryMmu("EEPROM_V", "KYGE", keypad);
 	assert.ok(mmu.cart.tiltSensor instanceof TiltSensor);
-	assert.equal(mmu.loadU8(0x0e008200), 0xa0);
+	assert.equal(mmu.loadU8(0x0e008200), 0x92);
 	assert.equal(mmu.loadU8(0x0e008300), 0x83);
 	const saveWritePending = mmu.save.writePending;
 
 	mmu.store8(0x0e008000, 0x55);
 	mmu.store8(0x0e008100, 0xaa);
 
-	assert.equal(mmu.loadU8(0x0e008200), 0x80);
+	assert.equal(mmu.loadU8(0x0e008200), 0x77);
 	assert.equal(mmu.loadU8(0x0e008300), 0x84);
-	assert.equal(mmu.loadU8(0x0e008400), 0xc0);
+	assert.equal(mmu.loadU8(0x0e008400), 0xc3);
 	assert.equal(mmu.loadU8(0x0e008500), 0x02);
 	assert.equal(mmu.save.writePending, saveWritePending);
+});
+
+test("tilt sensor maps stick travel to typical cartridge axis ranges", () => {
+	let axes = [0, 0];
+	const sensor = new TiltSensor({ getGamepadAxis(index) { return axes[index]; } });
+	assert.equal(sensor.x, 0x392, "X starts at its documented neutral value");
+	assert.equal(sensor.y, 0x3a0, "Y starts at its documented neutral value");
+
+	for (const [x, y, expectedX, expectedY] of [
+		[-1, -1, 0x2af, 0x2c3],
+		[0, 0, 0x392, 0x3a0],
+		[1, 1, 0x477, 0x480]
+	]) {
+		axes = [x, y];
+		sensor.sample();
+		assert.equal(sensor.x, expectedX);
+		assert.equal(sensor.y, expectedY);
+	}
 });
 
 test("tilt sensor activation is restricted to known product codes", () => {

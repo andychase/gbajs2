@@ -395,17 +395,22 @@ class ARMCore {
 		return next;
 	}
 	recordBIOSOpcode(address, opcode, width) {
-		var bios = this.mmu && this.mmu.bios;
-		if (
-			bios &&
-			typeof bios.recordFetchedOpcode == "function" &&
-			address >= 0 &&
-			address < this.mmu.SIZE_BIOS
-		) {
+		var mmu = this.mmu;
+		if (!mmu || address < 0) {
+			return;
+		}
+		var bios = mmu.bios;
+		if (!bios) {
+			return;
+		}
+		if (address < mmu.SIZE_BIOS) {
+			if (typeof bios.recordFetchedOpcode != "function") {
+				return;
+			}
 			bios.recordFetchedOpcode(opcode, width);
 			if (
 				!bios.real &&
-				bios.buffer.byteLength < this.mmu.SIZE_BIOS &&
+				bios.buffer.byteLength < mmu.SIZE_BIOS &&
 				this.mode == this.MODE_IRQ &&
 				address == 0x5c &&
 				(opcode >>> 0) == 0xe510f004
@@ -415,9 +420,8 @@ class ARMCore {
 				bios.hleIRQHandoffPending = true;
 			}
 		} else if (
-			bios &&
-			typeof bios.recordHLEStartupExit == "function" &&
-			address >= this.mmu.SIZE_BIOS
+			address >= mmu.SIZE_BIOS &&
+			typeof bios.recordHLEStartupExit == "function"
 		) {
 			if (bios.hleStartupPending) {
 				bios.recordHLEStartupExit();

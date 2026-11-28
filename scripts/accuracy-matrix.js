@@ -57,6 +57,11 @@ function validateManifest(manifest) {
 				!HASH_PATTERN.test(entry.expectedFramebufferSha256))) {
 			throw new TypeError("Test " + entry.id + " has an invalid framebuffer SHA-256");
 		}
+		if (entry.referenceFramebufferSha256 !== undefined &&
+			(typeof entry.referenceFramebufferSha256 !== "string" ||
+				!HASH_PATTERN.test(entry.referenceFramebufferSha256))) {
+			throw new TypeError("Test " + entry.id + " has an invalid reference framebuffer SHA-256");
+		}
 		if (entry.romSha256 !== undefined &&
 			(typeof entry.romSha256 !== "string" || !HASH_PATTERN.test(entry.romSha256))) {
 			throw new TypeError("Test " + entry.id + " has an invalid ROM SHA-256");
@@ -74,6 +79,8 @@ function validateManifest(manifest) {
 			romSha256: entry.romSha256 && entry.romSha256.toLowerCase(),
 			expectedFramebufferSha256:
 				entry.expectedFramebufferSha256 && entry.expectedFramebufferSha256.toLowerCase(),
+			referenceFramebufferSha256:
+				entry.referenceFramebufferSha256 && entry.referenceFramebufferSha256.toLowerCase(),
 			reference: typeof entry.reference === "string" ? entry.reference : null
 		};
 	});
@@ -130,6 +137,15 @@ function runAccuracyMatrix(options) {
 			result.framebufferSha256 = framebufferSha256;
 			result.framebuffer = path.basename(framebufferPath);
 			result.cycles = framebuffer.cycles;
+			if (entry.referenceFramebufferSha256) {
+				result.referenceFramebufferSha256 = entry.referenceFramebufferSha256;
+				result.referenceAgreement =
+					framebufferSha256 === entry.referenceFramebufferSha256
+						? "match"
+						: "different";
+			} else {
+				result.referenceAgreement = "not-compared";
+			}
 			if (entry.expectedFramebufferSha256) {
 				result.expectedFramebufferSha256 = entry.expectedFramebufferSha256;
 				result.status = framebufferSha256 === entry.expectedFramebufferSha256
@@ -145,8 +161,16 @@ function runAccuracyMatrix(options) {
 	});
 
 	const counts = { pass: 0, mismatch: 0, captured: 0, error: 0 };
+	const referenceAgreement = { match: 0, different: 0, notCompared: 0 };
 	for (const result of results) {
 		++counts[result.status];
+		if (result.referenceAgreement === "match") {
+			++referenceAgreement.match;
+		} else if (result.referenceAgreement === "different") {
+			++referenceAgreement.different;
+		} else {
+			++referenceAgreement.notCompared;
+		}
 	}
 	return {
 		schemaVersion: 1,
@@ -155,6 +179,7 @@ function runAccuracyMatrix(options) {
 		manifest: path.basename(manifestPath),
 		outputDirectory: outputDirectory,
 		counts: counts,
+		referenceAgreement: referenceAgreement,
 		ok: counts.mismatch === 0 && counts.error === 0,
 		tests: results
 	};
@@ -189,7 +214,7 @@ function parseArguments(argv) {
 function printUsage() {
 	process.stdout.write(
 		"Usage: node scripts/accuracy-matrix.js --manifest FILE.json [--output-dir DIR]\n" +
-		"Manifest paths are relative to the manifest file. Test entries accept id, rom, frames, inputs, bios, saveInput, romSha256, expectedFramebufferSha256, and reference.\n"
+		"Manifest paths are relative to the manifest file. Test entries accept id, rom, frames, inputs, bios, saveInput, romSha256, expectedFramebufferSha256, referenceFramebufferSha256, and reference.\n"
 	);
 }
 

@@ -231,12 +231,16 @@ test("emulator benchmark reports repeatable emulation and software-renderer samp
 	assert.equal(report.renderPath, "software");
 	assert.equal(report.framebufferConsistent, true);
 	assert.equal(report.cpuCyclesConsistent, true);
+	assert.equal(report.samples.romSetupMs.count, options.repeats);
 	assert.equal(report.samples.emulationFrameMs.count, 6);
+	assert.equal(report.samples.emulationFrameCpuMs.count, 6);
 	assert.equal(report.samples.emulationStepMs.count, 6);
 	assert.equal(report.samples.softwareRenderMs.count, 6);
 	assert.equal(report.samples.frameOverheadMs.count, 6);
 	assert.equal(report.samples.cyclesPerFrame.count, 6);
 	assert.ok(report.samples.emulationFrameMs.p50 >= 0);
+	assert.ok(report.samples.emulationFrameCpuMs.p50 >= 0);
+	assert.ok(report.samples.romSetupMs.p50 >= 0);
 	assert.ok(report.samples.softwareRenderMs.p50 >= 0);
 });
 
@@ -430,5 +434,6 @@ test("emulator benchmark CLI runs a ROM and emits a structured report", (t) => {
 	assert.equal(report.measuredFramesPerRepeat, 1);
 	assert.equal(report.repeats, 1);
 	assert.equal(report.samples.emulationFrameMs.count, 1);
+	assert.equal(report.samples.emulationFrameCpuMs.count, 1);
 	assert.equal(report.framebufferConsistent, true);
 });

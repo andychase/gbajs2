@@ -40,6 +40,70 @@ class GameBoyAdvanceGPIO {
 			this.device = new GameBoyAdvanceRTC(this);
 		}
 	}
+	freeze() {
+		var registers = null;
+		if (
+			this.rom &&
+			this.rom.view &&
+			this.rom.view.byteLength >= 0xca
+		) {
+			registers = [0xc4, 0xc6, 0xc8].map((offset) =>
+				this.rom.view.getUint16(offset, true)
+			);
+		}
+		return {
+			type: "gba-gpio",
+			readWrite: this.readWrite & 1,
+			direction: this.direction & 0xf,
+			registers: registers,
+			device: this.device && typeof this.device.freeze === "function"
+				? this.device.freeze()
+				: null
+		};
+	}
+	defrost(state) {
+		if (
+			!state ||
+			state.type !== "gba-gpio" ||
+			!Number.isInteger(state.readWrite) ||
+			state.readWrite < 0 ||
+			state.readWrite > 1 ||
+			!Number.isInteger(state.direction) ||
+			state.direction < 0 ||
+			state.direction > 0xf ||
+			(state.registers !== null &&
+				(!Array.isArray(state.registers) ||
+					state.registers.length !== 3 ||
+					!state.registers.every(function (value) {
+						return Number.isInteger(value) && value >= 0 && value <= 0xffff;
+					})))
+		) {
+			return false;
+		}
+		if (state.device) {
+			if (
+				!this.device ||
+				typeof this.device.isValidState !== "function" ||
+				!this.device.isValidState(state.device)
+			) {
+				return false;
+			}
+			this.device.defrost(state.device);
+		}
+		this.readWrite = state.readWrite;
+		this.direction = state.direction;
+		if (
+			Array.isArray(state.registers) &&
+			this.rom &&
+			this.rom.view &&
+			this.rom.view.byteLength >= 0xca
+		) {
+			[0xc4, 0xc6, 0xc8].forEach((offset, index) => {
+				this.rom.view.setUint16(offset, state.registers[index], true);
+			});
+		}
+		return true;
+	}
 	store16(offset, value) {
 		switch (offset) {
 			case 0xc4:
@@ -110,6 +174,7 @@ class GameBoyAdvanceCartridgeRumble {
 	constructor(gpio, keypad) {
 		this.gpio = gpio;
 		this.keypad = keypad;
+		this.stateType = "rumble";
 		this.pins = 0;
 		this.direction = 0;
 		this.rumbleActive = false;
@@ -216,6 +281,37 @@ class GameBoyAdvanceCartridgeRumble {
 			}
 		}
 	}
+	freeze() {
+		return {
+			type: this.stateType,
+			pins: this.pins & 0xf,
+			direction: this.direction & 0xf
+		};
+	}
+	isValidState(state) {
+		if (
+			!state ||
+			state.type !== this.stateType ||
+			!Number.isInteger(state.pins) ||
+			state.pins < 0 ||
+			state.pins > 0xf ||
+			!Number.isInteger(state.direction) ||
+			state.direction < 0 ||
+			state.direction > 0xf
+		) {
+			return false;
+		}
+		return true;
+	}
+	defrost(state) {
+		if (!this.isValidState(state)) {
+			return false;
+		}
+		this.stopRumble();
+		this.pins = state.pins;
+		this.direction = state.direction;
+		return true;
+	}
 	dispose() {
 		this.stopRumble();
 	}
@@ -224,8 +320,39 @@ class GameBoyAdvanceCartridgeRumble {
 class GameBoyAdvanceWarioWareGPIO extends GameBoyAdvanceCartridgeRumble {
 	constructor(gpio, keypad) {
 		super(gpio, keypad);
+		this.stateType = "wario-gyro";
 		this.sample = 0x6c0;
 		this.clockCount = 0;
+	}
+	freeze() {
+		var state = super.freeze();
+		state.sample = this.sample;
+		state.clockCount = this.clockCount;
+		return state;
+	}
+	isValidState(state) {
+		if (
+			!state ||
+			state.type !== this.stateType ||
+			!Number.isInteger(state.sample) ||
+			state.sample < 0 ||
+			state.sample > 0xfff ||
+			!Number.isInteger(state.clockCount) ||
+			state.clockCount < 0 ||
+			state.clockCount > 16 ||
+			!super.isValidState(state)
+		) {
+			return false;
+		}
+		return true;
+	}
+	defrost(state) {
+		if (!this.isValidState(state) || !super.defrost(state)) {
+			return false;
+		}
+		this.sample = state.sample;
+		this.clockCount = state.clockCount;
+		return true;
 	}
 	setPins(nybble) {
 		var previousPins = this.pins;
@@ -284,8 +411,35 @@ class GameBoyAdvanceTiltSensor {
 	constructor(keypad) {
 		this.keypad = keypad;
 		this.armed = false;
-		this.x = 0x3a0;
+		this.x = 0x392;
 		this.y = 0x3a0;
+	}
+	freeze() {
+		return {
+			type: "tilt",
+			armed: !!this.armed,
+			x: this.x & 0xfff,
+			y: this.y & 0xfff
+		};
+	}
+	defrost(state) {
+		if (
+			!state ||
+			state.type !== "tilt" ||
+			typeof state.armed !== "boolean" ||
+			!Number.isInteger(state.x) ||
+			state.x < 0 ||
+			state.x > 0xfff ||
+			!Number.isInteger(state.y) ||
+			state.y < 0 ||
+			state.y > 0xfff
+		) {
+			return false;
+		}
+		this.armed = state.armed;
+		this.x = state.x;
+		this.y = state.y;
+		return true;
 	}
 	write(offset, value) {
 		value &= 0xff;
@@ -325,7 +479,14 @@ class GameBoyAdvanceTiltSensor {
 			axis = 0;
 		}
 		axis = Math.max(-1, Math.min(1, axis));
-		return Math.max(0, Math.min(0xfff, Math.round(0x3a0 + axis * 0xe0)));
+		// Typical Yoshi-type sensors have different centers and ranges for X
+		// and Y. Values vary between cartridges, but matching these reference
+		// points keeps neutral input and full stick travel close to hardware.
+		var minimum = axisIndex === 0 ? 0x2af : 0x2c3;
+		var center = axisIndex === 0 ? 0x392 : 0x3a0;
+		var maximum = axisIndex === 0 ? 0x477 : 0x480;
+		var span = axis < 0 ? center - minimum : maximum - center;
+		return Math.max(0, Math.min(0xfff, Math.round(center + axis * span)));
 	}
 	sample() {
 		this.x = this.sampleAxis(0);
@@ -336,6 +497,7 @@ class GameBoyAdvanceTiltSensor {
 class GameBoyAdvanceRTC {
 	constructor(gpio) {
 		this.gpio = gpio;
+		this.stateType = "rtc";
 
 		// PINOUT: SCK | SIO | CS | -
 		this.pins = 0;
@@ -380,6 +542,77 @@ class GameBoyAdvanceRTC {
 		0, // Minute
 			0 // Second
 		];
+	}
+	freeze() {
+		return {
+			type: this.stateType,
+			pins: this.pins & 7,
+			direction: this.direction & 0xf,
+			transferStep: this.transferStep,
+			reading: this.reading & 0x80,
+			bitsRead: this.bitsRead,
+			bits: this.bits & 0xff,
+			command: this.command,
+			bytesRemaining: this.bytesRemaining,
+			control: this.control & 0x6a,
+			time: this.time.slice(0, 7)
+		};
+	}
+	isValidState(state) {
+		if (
+			!state ||
+			state.type !== this.stateType ||
+			!Number.isInteger(state.pins) ||
+			state.pins < 0 ||
+			state.pins > 7 ||
+			!Number.isInteger(state.direction) ||
+			state.direction < 0 ||
+			state.direction > 0xf ||
+			!Number.isInteger(state.transferStep) ||
+			state.transferStep < 0 ||
+			state.transferStep > 2 ||
+			!Number.isInteger(state.bitsRead) ||
+			state.bitsRead < 0 ||
+			state.bitsRead > 7 ||
+			!Number.isInteger(state.command) ||
+			state.command < -1 ||
+			state.command > 7 ||
+			!Number.isInteger(state.bytesRemaining) ||
+			state.bytesRemaining < 0 ||
+			state.bytesRemaining > 7 ||
+			!Number.isInteger(state.reading) ||
+			(state.reading !== 0 && state.reading !== 0x80) ||
+			!Number.isInteger(state.bits) ||
+			state.bits < 0 ||
+			state.bits > 0xff ||
+			!Number.isInteger(state.control) ||
+			state.control < 0 ||
+			state.control > 0xff ||
+			!Array.isArray(state.time) ||
+			state.time.length !== 7 ||
+			!state.time.every(function (value) {
+				return Number.isInteger(value) && value >= 0 && value <= 0xff;
+			})
+		) {
+			return false;
+		}
+		return true;
+	}
+	defrost(state) {
+		if (!this.isValidState(state)) {
+			return false;
+		}
+		this.pins = state.pins;
+		this.direction = state.direction;
+		this.transferStep = state.transferStep;
+		this.reading = state.reading;
+		this.bitsRead = state.bitsRead;
+		this.bits = state.bits;
+		this.command = state.command;
+		this.bytesRemaining = state.bytesRemaining;
+		this.control = state.control & 0x6a;
+		this.time = state.time.slice();
+		return true;
 	}
 	setPins(nybble) {
 		switch (this.transferStep) {
@@ -516,6 +749,7 @@ class GameBoyAdvanceRTC {
 class GameBoyAdvanceBoktaiGPIO {
 	constructor(gpio, lightLevel) {
 		this.gpio = gpio;
+		this.stateType = "boktai";
 		this.rtc = new GameBoyAdvanceRTC(gpio);
 		this.lightSensor = new GameBoyAdvanceLightSensor(gpio, lightLevel);
 		this.pins = 0;
@@ -533,6 +767,37 @@ class GameBoyAdvanceBoktaiGPIO {
 	setLightLevel(level) {
 		this.lightSensor.setLightLevel(level);
 	}
+	freeze() {
+		return {
+			type: this.stateType,
+			pins: this.pins & 0xf,
+			rtc: this.rtc.freeze(),
+			lightSensor: this.lightSensor.freeze()
+		};
+	}
+	isValidState(state) {
+		if (
+			!state ||
+			state.type !== this.stateType ||
+			!Number.isInteger(state.pins) ||
+			state.pins < 0 ||
+			state.pins > 0xf ||
+			!this.rtc.isValidState(state.rtc) ||
+			!this.lightSensor.isValidState(state.lightSensor)
+		) {
+			return false;
+		}
+		return true;
+	}
+	defrost(state) {
+		if (!this.isValidState(state)) {
+			return false;
+		}
+		this.rtc.defrost(state.rtc);
+		this.lightSensor.defrost(state.lightSensor);
+		this.pins = state.pins;
+		return true;
+	}
 }
 
 class GameBoyAdvanceLightSensor {
@@ -545,6 +810,51 @@ class GameBoyAdvanceLightSensor {
 		this.sample = 0xff;
 		this.lightLevel = 0;
 		this.setLightLevel(lightLevel);
+	}
+	freeze() {
+		return {
+			pins: this.pins & 0xf,
+			direction: this.direction & 0xf,
+			counter: this.counter,
+			edge: !!this.edge,
+			sample: this.sample & 0xff,
+			lightLevel: this.lightLevel
+		};
+	}
+	isValidState(state) {
+		if (
+			!state ||
+			!Number.isInteger(state.pins) ||
+			state.pins < 0 ||
+			state.pins > 0xf ||
+			!Number.isInteger(state.direction) ||
+			state.direction < 0 ||
+			state.direction > 0xf ||
+			!Number.isSafeInteger(state.counter) ||
+			state.counter < 0 ||
+			typeof state.edge !== "boolean" ||
+			!Number.isInteger(state.sample) ||
+			state.sample < 0 ||
+			state.sample > 0xff ||
+			!Number.isInteger(state.lightLevel) ||
+			state.lightLevel < 0 ||
+			state.lightLevel > 100
+		) {
+			return false;
+		}
+		return true;
+	}
+	defrost(state) {
+		if (!this.isValidState(state)) {
+			return false;
+		}
+		this.pins = state.pins;
+		this.direction = state.direction;
+		this.counter = state.counter;
+		this.edge = state.edge;
+		this.sample = state.sample;
+		this.lightLevel = state.lightLevel;
+		return true;
 	}
 	setLightLevel(level) {
 		level = Number(level);

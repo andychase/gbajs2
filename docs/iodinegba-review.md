@@ -93,6 +93,41 @@ References: [IodineGBA cartridge marker detection](https://github.com/taisel/Iod
 [IodineGBA Flash command handling](https://github.com/taisel/IodineGBA/blob/master/IodineGBA/core/cartridge/FLASH.js),
 [mGBA Flash operations and polling](https://github.com/mgba-emu/mgba/blob/master/src/gba/savedata.c).
 
+### Keep opcode dispatch cached and service devices by deadlines
+
+IodineGBA's CPU keeps ARM/Thumb pipeline state and dispatches decoded
+instructions through lookup tables; its run loop separates ARM, Thumb, IRQ,
+DMA, and halt states, while timer/audio code advances to the next overflow.
+gbajs2 already has the same useful shape with per-page decoded-instruction
+caches and a next-event deadline. Its CPU hot loop skips `updateTimers()` until
+the next scheduled deadline is reached. Keep that deadline check and the
+existing cached compiler; the upstream switch-based decoder is an older
+implementation and does not justify replacing gbajs2's current code cache.
+
+References: [IodineGBA ARM dispatch](https://github.com/taisel/IodineGBA/blob/master/IodineGBA/core/CPU/ARM.js),
+[IodineGBA run loop](https://github.com/taisel/IodineGBA/blob/master/IodineGBA/core/RunLoop.js),
+[IodineGBA timer scheduling](https://github.com/taisel/IodineGBA/blob/master/IodineGBA/core/Timer.js).
+
+### Use width-specific memory views on little-endian hosts
+
+IodineGBA's memory module keeps byte, halfword, and word views over the same
+RAM buffer, and only installs the wider typed-array views when the host is
+little-endian. That is a good fit for the GBA's little-endian bus and avoids
+re-decoding byte order on each aligned RAM access. gbajs2 now uses the same
+principle in its generic memory view: byte loads/stores use byte arrays, and
+aligned 16/32-bit accesses use typed arrays on little-endian hosts. Unaligned
+halfword reads and hosts with a different byte order retain the `DataView`
+path, which keeps the existing behavior explicit.
+
+A repeatable Castlevania benchmark on the same M3/Node setup showed an 18%
+lower emulation-frame p50 and 29% lower p95 after this change; framebuffer
+hashes and final CPU cycles matched across all three runs on both versions.
+The measured scene was the ROM's initial sequence, not a combat checkpoint, so
+the result demonstrates a measurable memory-path gain but does not establish
+the same gain in every game scene or browser.
+
+Reference: [IodineGBA memory views](https://github.com/taisel/IodineGBA/blob/master/IodineGBA/core/Memory.js).
+
 ### Keep disconnected JoyBus registers useful
 
 IodineGBA initializes JoyBus send and receive words to the idle-high value and
@@ -106,6 +141,18 @@ requires a host transport and protocol driver.
 References: [IodineGBA serial register model](https://github.com/taisel/IodineGBA/blob/master/IodineGBA/core/Serial.js),
 [mGBA JoyBus MMIO behavior](https://sources.debian.org/src/mgba/0.8.4%2Bdfsg-2/src/gba/io.c),
 [GBA JoyBus register notes](https://mgba-emu.github.io/gbatek/#4000140h--joycnt--joy-bus-control-register-rw).
+
+### Enable cartridge GPIO only when the cartridge has that hardware
+
+The ROM window at offsets `0xC4`–`0xC8` is a GPIO register window on cartridges
+with RTC or sensor hardware. Ordinary cartridges ignore writes there and keep
+their ROM bytes visible. gbajs2 now enables the window for the known RTC,
+Boktai, WarioWare Twisted, Drill Dozer, and Goodboy Galaxy product codes, or
+when it finds the `SIIRTC_V` library marker. This avoids turning ordinary ROM
+writes into GPIO state changes while preserving RTC detection for standard
+ROMs. mGBA uses cartridge hardware overrides for these device families and
+keeps the GPIO protocol in its cartridge hardware layer: [mGBA overrides](https://github.com/mgba-emu/mgba/blob/master/src/gba/overrides.c),
+[mGBA GPIO implementation](https://github.com/mgba-emu/mgba/blob/master/src/gba/cart/gpio.c).
 
 ## What not to infer or copy wholesale
 

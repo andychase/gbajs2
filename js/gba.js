@@ -63,6 +63,9 @@ class GameBoyAdvance {
 
 		this.seenFrame = false;
 		this.seenSave = false;
+		this.savedataRetryFrames = 0;
+		this.savedataStoreFailed = false;
+		this.lastSavedataResetBlocked = false;
 		this.lastVblank = 0;
 
 		this.queue = null;
@@ -76,6 +79,14 @@ class GameBoyAdvance {
 		if (window.addEventListener) {
 			window.addEventListener("pagehide", function () {
 				self.flushPendingSavedata();
+			});
+			window.addEventListener("beforeunload", function (event) {
+				if (self.flushPendingSavedata()) {
+					return;
+				}
+				event.preventDefault();
+				event.returnValue = "";
+				return "";
 			});
 		}
 		window.queueFrame = function (f) {
@@ -140,7 +151,9 @@ class GameBoyAdvance {
 		this.mmu.loadBios(bios, real);
 	}
 	setRom(rom) {
-		this.reset();
+		if (!this.reset()) {
+			return false;
+		}
 
 		this.rom = this.mmu.loadRom(rom, true);
 		if (!this.rom) {
@@ -210,7 +223,19 @@ class GameBoyAdvance {
 	reset() {
 		// Reset replaces the CPU and video state, so invalidate any queued run
 		// callbacks before clearing the old cartridge and its pending writes.
-		this.pause();
+		// Keep the old machine alive if its battery save could not be persisted.
+		this.lastSavedataResetBlocked = false;
+		if (!this.pause()) {
+			this.lastSavedataResetBlocked = true;
+			return false;
+		}
+		if (
+			this.sio &&
+			this.sio.linkLayer &&
+			typeof this.sio.linkLayer.disconnect == "function"
+		) {
+			this.sio.linkLayer.disconnect("游戏重置后已断开本机联机");
+		}
 		this.saveRomIdentity = null;
 		this.saveRomIdentityReady = null;
 		this.savedataSource = null;
@@ -234,15 +259,28 @@ class GameBoyAdvance {
 			this.mmu.bios.beginHLEBoot();
 		}
 		this.cpu.resetCPU(0);
+		return true;
 	}
 	step() {
-		while (!(this.irq && this.irq.stopped) && this.doStep()) {
-			this.cpu.step();
+		var irq = this.irq;
+		var cpu = this.cpu;
+		if (this.doStep === this.waitFrame) {
+			// The default callback only checks and clears the frame marker. Inline
+			// that operation in the hot instruction loop to avoid one call per op.
+			while (!(irq && irq.stopped) && !this.seenFrame) {
+				cpu.step();
+			}
+			this.seenFrame = false;
+		} else {
+			// Preserve custom frame callbacks used by embedders and tests.
+			while (!(irq && irq.stopped) && this.doStep()) {
+				cpu.step();
+			}
 		}
 		// A STOP write can end a frame before waitFrame consumes the frame
 		// callback. Do not let that stale marker shorten the first frame after
 		// the keypad wakes the system.
-		if (this.irq && this.irq.stopped) {
+		if (irq && irq.stopped) {
 			this.seenFrame = false;
 		}
 	}
@@ -260,7 +298,7 @@ class GameBoyAdvance {
 			clearTimeout(this.queue);
 			this.queue = null;
 		}
-		this.flushPendingSavedata();
+		return this.flushPendingSavedata();
 	}
 	flushPendingSavedata() {
 		// Save writes are normally persisted one frame after the cartridge has
@@ -270,12 +308,49 @@ class GameBoyAdvance {
 			!this.mmu.save ||
 			(!this.seenSave && !this.mmu.saveNeedsFlush())
 		) {
+			return true;
+		}
+		var stored = this.persistPendingSavedata();
+		this.mmu.flushSave();
+		return stored;
+	}
+	persistPendingSavedata() {
+		var stored = false;
+		try {
+			stored = this.storeSavedata() === true;
+		} catch (error) {
+			this.WARN("Could not store savedata! " + error);
+		}
+		if (!stored) {
+			this.seenSave = true;
+			this.savedataRetryFrames = 60;
+			if (
+				!this.savedataStoreFailed &&
+				typeof this.onSavedataStoreError == "function"
+			) {
+				try {
+					this.onSavedataStoreError();
+				} catch (error) {
+					// UI reporting failures must not affect the pending battery save.
+				}
+			}
+			this.savedataStoreFailed = true;
 			return false;
 		}
-		var stored = this.storeSavedata();
-		this.mmu.flushSave();
 		this.seenSave = false;
-		return stored;
+		this.savedataRetryFrames = 0;
+		if (
+			this.savedataStoreFailed &&
+			typeof this.onSavedataStoreRecovered == "function"
+		) {
+			try {
+				this.onSavedataStoreRecovered();
+			} catch (error) {
+				// UI reporting failures must not affect a successful battery save.
+			}
+		}
+		this.savedataStoreFailed = false;
+		return true;
 	}
 	advanceFrame() {
 		if (
@@ -294,13 +369,19 @@ class GameBoyAdvance {
 		}
 		if (this.seenSave) {
 			if (!this.mmu.saveNeedsFlush()) {
-				this.storeSavedata();
-				this.seenSave = false;
+				if (this.savedataRetryFrames > 0) {
+					--this.savedataRetryFrames;
+				}
+				if (!this.savedataRetryFrames) {
+					this.persistPendingSavedata();
+				}
 			} else {
 				this.mmu.flushSave();
+				this.savedataRetryFrames = 0;
 			}
 		} else if (this.mmu.saveNeedsFlush()) {
 			this.seenSave = true;
+			this.savedataRetryFrames = 0;
 			this.mmu.flushSave();
 		}
 	}
@@ -638,19 +719,10 @@ class GameBoyAdvance {
 					this.savedataSource = "rom";
 					notifyStored(this.saveRomIdentity);
 				} else if (this.saveRomIdentityReady) {
-					var identityReady = this.saveRomIdentityReady;
-					identityReady.then(function (identity) {
-						if (!identity) {
-							return;
-						}
-						storage.writeForRom(cart.code, identity, saveBytes);
-						if (self.mmu && self.mmu.cart === cart && self.saveRomIdentity === identity) {
-							self.savedataSource = "rom";
-						}
-						notifyStored(identity);
-					}).catch(function (error) {
-						self.WARN("Could not store savedata! " + error);
-					});
+					// Do not treat a queued Promise as a completed battery write. The
+					// normal game-loading path waits for this identity; if it is still
+					// pending, keep the save dirty and retry once the next frame runs.
+					return false;
 				} else {
 					throw new Error("ROM identity is not ready for battery save storage");
 				}
@@ -770,6 +842,27 @@ class GameBoyAdvance {
 			this.audio.pause(false);
 		}
 		this.irq.pollNextEvent();
+	}
+	restoreState(frost) {
+		var previous = this.freeze();
+		try {
+			this.defrost(frost);
+		} catch (error) {
+			try {
+				this.defrost(previous);
+			} catch (rollbackError) {
+				if (error && typeof error === "object") {
+					try {
+						error.rollbackError = rollbackError;
+						error.stateRestoreRollbackFailed = true;
+					} catch (ignored) {
+						// Preserve the original restore error if it cannot be annotated.
+					}
+				}
+			}
+			throw error;
+		}
+		return true;
 	}
 	log(level, message) {}
 	setLogger(logger) {

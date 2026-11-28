@@ -73,6 +73,55 @@ test("accuracy matrix reports mismatches and continues through the manifest", ()
 	assert.equal(report.tests[1].status, "captured");
 });
 
+test("accuracy matrix separates canonical pass hashes from emulator agreement", () => {
+	const directory = fs.mkdtempSync(path.join(os.tmpdir(), "gbajs2-accuracy-"));
+	const romPath = path.join(directory, "loop.gba");
+	const manifestPath = path.join(directory, "manifest.json");
+	const rom = makeLoopingRom();
+	const passHash = sha256(runHeadlessRom({ rom, frames: 1 }).framebuffer);
+	fs.writeFileSync(romPath, rom);
+	fs.writeFileSync(manifestPath, JSON.stringify({
+		tests: [
+			{
+				id: "canonical-pass-with-different-mgba-frame",
+				rom: "loop.gba",
+				frames: 1,
+				expectedFramebufferSha256: passHash,
+				referenceFramebufferSha256: "0".repeat(64),
+				reference: "mGBA capture with a known test failure"
+			},
+			{
+				id: "reference-only",
+				rom: "loop.gba",
+				frames: 1,
+				referenceFramebufferSha256: passHash,
+				reference: "mGBA capture"
+			},
+			{ id: "no-reference", rom: "loop.gba", frames: 1 }
+		]
+	}));
+
+	const report = runAccuracyMatrix({ manifestPath });
+
+	assert.equal(report.ok, true);
+	assert.deepEqual(report.counts, {
+		pass: 1,
+		mismatch: 0,
+		captured: 2,
+		error: 0
+	});
+	assert.deepEqual(report.referenceAgreement, {
+		match: 1,
+		different: 1,
+		notCompared: 1
+	});
+	assert.equal(report.tests[0].status, "pass");
+	assert.equal(report.tests[0].referenceAgreement, "different");
+	assert.equal(report.tests[1].status, "captured");
+	assert.equal(report.tests[1].referenceAgreement, "match");
+	assert.equal(report.tests[2].referenceAgreement, "not-compared");
+});
+
 test("accuracy matrix CLI writes its report and returns nonzero for mismatch", () => {
 	const directory = fs.mkdtempSync(path.join(os.tmpdir(), "gbajs2-accuracy-cli-"));
 	const romPath = path.join(directory, "loop.gba");
@@ -106,5 +155,14 @@ test("accuracy matrix rejects unsafe or ambiguous manifest entries", () => {
 	assert.throws(
 		() => validateManifest({ tests: [{ id: "one", rom: "one.gba", frames: 0 }] }),
 		/frames/
+	);
+	assert.throws(
+		() => validateManifest({ tests: [{
+			id: "one",
+			rom: "one.gba",
+			frames: 1,
+			referenceFramebufferSha256: "bad-hash"
+		}] }),
+		/reference framebuffer SHA-256/
 	);
 });

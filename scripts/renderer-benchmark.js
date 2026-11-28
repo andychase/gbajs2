@@ -65,12 +65,18 @@ function createRenderer(usePackedPixels) {
 
 function measure(sample, iterations) {
 	const renderer = sample.renderer;
+	const cpuStart = process.cpuUsage();
 	const start = performance.now();
 	for (let line = 0; line < iterations; ++line) {
 		renderer.vcount = line % renderer.VERTICAL_PIXELS;
 		renderer.finishScanline(renderer.scanline);
 	}
-	return performance.now() - start;
+	const elapsedMs = performance.now() - start;
+	const elapsedCpu = process.cpuUsage(cpuStart);
+	return {
+		wallMs: elapsedMs,
+		cpuMs: (elapsedCpu.user + elapsedCpu.system) / 1000
+	};
 }
 
 function percentile(values, p) {
@@ -86,6 +92,9 @@ function runBenchmark(options) {
 	measure(bytewiseSample, warmupIterations);
 	const packedMs = [];
 	const bytewiseMs = [];
+	const packedCpuMs = [];
+	const bytewiseCpuMs = [];
+	const pairedCpuSpeedups = [];
 	for (let repeat = 0; repeat < options.repeats; ++repeat) {
 		let packed;
 		let bytewise;
@@ -96,14 +105,21 @@ function runBenchmark(options) {
 			packed = measure(packedSample, options.iterations);
 			bytewise = measure(bytewiseSample, options.iterations);
 		}
-		packedMs.push(packed / options.iterations);
-		bytewiseMs.push(bytewise / options.iterations);
+		packedMs.push(packed.wallMs / options.iterations);
+		bytewiseMs.push(bytewise.wallMs / options.iterations);
+		packedCpuMs.push(packed.cpuMs / options.iterations);
+		bytewiseCpuMs.push(bytewise.cpuMs / options.iterations);
+		pairedCpuSpeedups.push(
+			(bytewise.cpuMs / packed.cpuMs - 1) * 100
+		);
 	}
 	const outputsMatch = Buffer.from(packedSample.data).equals(
 		Buffer.from(bytewiseSample.data)
 	);
 	const packedMedian = percentile(packedMs, 0.5);
 	const bytewiseMedian = percentile(bytewiseMs, 0.5);
+	const packedCpuMedian = percentile(packedCpuMs, 0.5);
+	const bytewiseCpuMedian = percentile(bytewiseCpuMs, 0.5);
 	return {
 		benchmark: "software-renderer-finishScanline-backdrop",
 		iterations: options.iterations,
@@ -111,13 +127,24 @@ function runBenchmark(options) {
 		pixelsWritten: options.iterations * 240,
 		packedPixelPath: {
 			medianMsPerScanline: packedMedian,
-			p95MsPerScanline: percentile(packedMs, 0.95)
+			p95MsPerScanline: percentile(packedMs, 0.95),
+			medianCpuMsPerScanline: packedCpuMedian,
+			p95CpuMsPerScanline: percentile(packedCpuMs, 0.95)
 		},
 		bytewisePath: {
 			medianMsPerScanline: bytewiseMedian,
-			p95MsPerScanline: percentile(bytewiseMs, 0.95)
+			p95MsPerScanline: percentile(bytewiseMs, 0.95),
+			medianCpuMsPerScanline: bytewiseCpuMedian,
+			p95CpuMsPerScanline: percentile(bytewiseCpuMs, 0.95)
 		},
 		medianSpeedupPercent: (bytewiseMedian / packedMedian - 1) * 100,
+		medianCpuSpeedupPercent:
+			(bytewiseCpuMedian / packedCpuMedian - 1) * 100,
+		pairedCpuSpeedupPercent: {
+			median: percentile(pairedCpuSpeedups, 0.5),
+			p05: percentile(pairedCpuSpeedups, 0.05),
+			p95: percentile(pairedCpuSpeedups, 0.95)
+		},
 		outputsMatch: outputsMatch
 	};
 }
@@ -125,7 +152,7 @@ function runBenchmark(options) {
 function printUsage() {
 	process.stdout.write(
 		"Usage: node scripts/renderer-benchmark.js [--iterations 10000..1000000] [--repeats 5..31]\n" +
-		"Measures the software renderer's simple backdrop scanline path against its byte-wise fallback.\n"
+		"Measures the software renderer's backdrop scanline path against its byte-wise fallback, with wall, process-CPU, and paired timing.\n"
 	);
 }
 

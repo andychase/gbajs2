@@ -17,6 +17,7 @@
 		<script src="js/irq.js"></script>
 		<script src="js/keypad.js"></script>
 		<script src="js/sio.js"></script>
+		<script src="js/link.js"></script>
 		<script src="js/savedata.js"></script>
 		<script src="js/save-store.js"></script>
 		<script src="js/iodine-save.js"></script>
@@ -102,13 +103,16 @@
 				}
 				let label;
 				if (mapping.type === 'axis') {
-					const directions = {
-						0: mapping.direction < 0 ? '←' : '→',
-						1: mapping.direction < 0 ? '↑' : '↓',
-						2: mapping.direction < 0 ? '←' : '→',
-						3: mapping.direction < 0 ? '↑' : '↓'
-					};
-					label = (mapping.index < 2 ? '左摇杆 ' : '右摇杆 ') + directions[mapping.index];
+					const directions = mapping.direction < 0
+						? ['←', '↑', '←', '↑']
+						: ['→', '↓', '→', '↓'];
+					if (mapping.index < directions.length) {
+						label = (mapping.index < 2 ? '左摇杆 ' : '右摇杆 ') +
+							directions[mapping.index];
+					} else {
+						label = '第 ' + (mapping.index + 1) + ' 轴 ' +
+							(mapping.direction < 0 ? '负向' : '正向');
+					}
 				} else {
 					const buttons = {
 						0: '下方键',
@@ -379,6 +383,22 @@
 					);
 					gba.savedataStorage = batterySaveStore;
 					gba.onSavedataStored = refreshBatterySaveList;
+					gba.onSavedataStoreError = function () {
+						setSavedataStatus(
+							'本机存档写入失败，进度仍保留在当前游戏中。请检查浏览器存储空间或权限；恢复存储后，运行游戏会自动重试。'
+						);
+					};
+					gba.onSavedataStoreRecovered = function () {
+						let status = document.getElementById('savedata-status');
+						if (
+							status &&
+							/^(本机存档写入失败|无法切换游戏：当前进度|无法重置：当前进度)/.test(
+								status.textContent
+							)
+						) {
+							setSavedataStatus('');
+						}
+					};
 					gba.keypad.onMappingChange = renderInputMappings;
 					gba.keypad.onGamepadChange = function (count) {
 						renderGamepadStatus(count);
@@ -478,6 +498,12 @@
 						};
 						pending.then(start, start);
 					} else {
+						if (gba.lastSavedataResetBlocked) {
+							pause.textContent = '继续';
+							setSavedataStatus(
+								'无法切换游戏：当前进度尚未写入本机存档。请检查存储空间或权限，点“继续”重试保存成功后再切换。'
+							);
+						}
 						load.textContent = '加载失败';
 						setTimeout(function () {
 							load.textContent = '选择游戏';
@@ -515,8 +541,16 @@
 				if (stateSlotBusy) {
 					return;
 				}
-				gba.pause();
-				gba.reset();
+				if (!gba.reset()) {
+					let pause = document.getElementById('pause');
+					if (pause) {
+						pause.textContent = '继续';
+					}
+					setSavedataStatus(
+						'无法重置：当前进度尚未写入本机存档。请检查存储空间或权限，点“继续”重试保存成功后再重置。'
+					);
+					return;
+				}
 				refreshIodineSaveImportControls();
 				let load = document.getElementById('select');
 				load.textContent = '选择游戏';
@@ -1181,6 +1215,10 @@
 							if (message.source === debug) {
 								debug = null;
 								setDebuggerStatus('调试器已关闭；需要时可再次打开。');
+								let pauseButton = document.getElementById('pause');
+								if (pauseButton && gba) {
+									pauseButton.textContent = gba.paused ? '继续' : '暂停';
+								}
 							}
 					}
 				};
@@ -1326,6 +1364,7 @@
 			registerFullscreenChangeListeners();
 		</script>
 		<script src="resources/state-slots-ui.js"></script>
+		<script src="resources/link-ui.js"></script>
 	</head>
 	<body>
 		<div class="app-shell">
@@ -1391,6 +1430,26 @@
 								<input id="boktai-light-level" type="range" min="0" max="100" step="1" value="0" oninput="setBoktaiLightLevel(this.value, false)" onchange="setBoktaiLightLevel(this.value, true)" />
 								<p>调高后，游戏会检测到更多日照。设置按游戏保存在本机。</p>
 							</div>
+							<details id="local-link-panel" class="local-link-panel">
+								<summary>本机多人连接</summary>
+								<p class="state-slot-help">在同一浏览器、同一地址的其他标签页载入同一 ROM，填写相同房间号并选择不同玩家编号。</p>
+								<div class="local-link-controls">
+									<div class="local-link-field">
+										<label for="local-link-room">房间号</label>
+										<input id="local-link-room" type="text" maxlength="32" autocomplete="off" placeholder="例如 gba-room-1" />
+										<button type="button" onclick="generateLocalLinkRoom()">生成</button>
+									</div>
+									<div class="local-link-field">
+										<label for="local-link-player">玩家编号</label>
+										<select id="local-link-player"><option value="0">玩家 1（主机）</option><option value="1">玩家 2</option><option value="2">玩家 3</option><option value="3">玩家 4</option></select>
+									</div>
+									<div class="local-link-actions">
+										<button id="connect-local-link" type="button" onclick="connectLocalLink()">连接</button>
+										<button id="disconnect-local-link" type="button" onclick="disconnectLocalLink()" disabled>断开</button>
+									</div>
+								</div>
+								<p id="local-link-status" class="status-message" role="status" aria-live="polite">仅支持同一浏览器来源下的本机多人连接。</p>
+							</details>
 							<details id="state-slot-panel" class="state-slot-panel">
 								<summary>状态存档 · 9 个槽位</summary>
 								<p class="state-slot-help">状态存档记录当前游戏进度；可保存在本机槽位，也可导出当前状态文件备份。</p>

@@ -216,6 +216,9 @@ function makeGba(cart) {
 			this.counter = state.counter;
 			this.restoredState = state;
 			this.defrostCount++;
+			if (state.failAfterMutation) {
+				throw new Error("invalid state body");
+			}
 		}
 	};
 }
@@ -275,6 +278,32 @@ test("save slots round-trip a paused snapshot and resume prior playback", async 
 	assert.equal(gba.defrostCount, 1);
 	assert.equal(gba.running, true);
 	assert.equal(gba.runCount, 2);
+});
+
+test("invalid state data rolls back partial changes and resumes prior playback", async () => {
+	const { StateSlots, StateStore } = makeHarness();
+	const serializer = makeSerializer();
+	const store = new StateStore();
+	const game = cart();
+	const gba = makeGba(game);
+	gba.counter = 77;
+	const slots = new StateSlots(gba, serializer, store);
+	const gameId = await StateSlots.identifyRom(game);
+	await store.put({
+		key: gameId + "::1",
+		gameId,
+		romTitle: game.title,
+		slot: 1,
+		savedAt: Date.now(),
+		stateBlob: serializer.serialize({ counter: 12, failAfterMutation: true })
+	});
+
+	await assert.rejects(slots.load(1), /invalid state body/);
+
+	assert.equal(gba.counter, 77);
+	assert.equal(gba.defrostCount, 2, "failed restore is followed by rollback");
+	assert.equal(gba.running, true, "the previous playback state resumes");
+	assert.equal(gba.runCount, 1);
 });
 
 test("save slots pause and resume through the active debugger controller", async () => {

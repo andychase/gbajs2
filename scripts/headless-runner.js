@@ -348,6 +348,7 @@ function runHeadlessRom(options) {
 	const profileData = profile
 		? {
 			emulationFrameMs: [],
+			emulationFrameCpuMs: [],
 			emulationStepMs: [],
 			softwareRenderMs: [],
 			frameOverheadMs: [],
@@ -370,9 +371,11 @@ function runHeadlessRom(options) {
 	try {
 		gba.setCanvas(canvas);
 		gba.setBios(bios, !!options.bios);
+		const romSetupStart = profile ? performance.now() : 0;
 		if (!gba.setRom(rom)) {
 			throw new Error("ROM is invalid or shorter than a GBA cartridge header");
 		}
+		const romSetupMs = profile ? performance.now() - romSetupStart : null;
 		if (options.saveData) {
 			gba.setSavedata(toArrayBuffer(options.saveData, "Save data"));
 		}
@@ -441,12 +444,17 @@ function runHeadlessRom(options) {
 			const frameStartStepMs = emulationStepMs;
 			const frameStartScanlines = renderedScanlines;
 			const frameStartMs = profile ? performance.now() : 0;
+			const frameStartCpuUsage = profile ? process.cpuUsage() : null;
 			gba.advanceFrame();
 			if (profile && frame >= warmupFrames) {
 				const frameMs = performance.now() - frameStartMs;
+				const frameCpuUsage = process.cpuUsage(frameStartCpuUsage);
 				const stepMs = emulationStepMs - frameStartStepMs;
 				const renderMs = softwareRenderMs - frameStartRenderMs;
 				profileData.emulationFrameMs.push(frameMs);
+				profileData.emulationFrameCpuMs.push(
+					(frameCpuUsage.user + frameCpuUsage.system) / 1000
+				);
 				profileData.emulationStepMs.push(stepMs);
 				profileData.softwareRenderMs.push(
 					renderMs
@@ -478,7 +486,9 @@ function runHeadlessRom(options) {
 			result.profile = {
 				warmupFrames: warmupFrames,
 				measuredFrames: options.frames,
+				romSetupMs: romSetupMs,
 				emulationFrameMs: profileData.emulationFrameMs,
+				emulationFrameCpuMs: profileData.emulationFrameCpuMs,
 				emulationStepMs: profileData.emulationStepMs,
 				softwareRenderMs: profileData.softwareRenderMs,
 				frameOverheadMs: profileData.frameOverheadMs,

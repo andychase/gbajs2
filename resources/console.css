@@ -139,6 +139,12 @@ h2 {
 	color: #c3cfdd;
 }
 
+#consoleRetention {
+	margin: 8px 0 0;
+	color: #8f9fb4;
+	font-size: 12px;
+}
+
 #console {
 	min-height: 140px;
 	max-height: 40vh;
@@ -187,6 +193,28 @@ h2 {
 #display select {
 	width: 100%;
 	padding: 6px 9px;
+}
+
+.tile-view-controls {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 8px;
+	margin-top: 8px;
+	text-align: left;
+}
+
+.tile-view-controls[hidden] {
+	display: none;
+}
+
+.tile-view-controls label {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+}
+
+.tile-view-controls select {
+	width: auto !important;
 }
 
 #debugViewer {

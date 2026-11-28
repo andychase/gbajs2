@@ -1,6 +1,8 @@
 function Console(gba) {
 	this.cpu = gba.cpu;
 	this.gba = gba;
+	this.previousLogger = gba.log;
+	this.previousLogLevel = gba.logLevel;
 	this.ul = document.getElementById('console');
 	this.gprs = document.getElementById('gprs');
 	this.memory = new Memory(gba.mmu);
@@ -16,8 +18,26 @@ function Console(gba) {
 	this.update();
 
 	var self = this;
-	gba.setLogger(function (level, message) { self.log(level, message) });
+	this.logger = function (level, message) { self.log(level, message) };
+	this.gba.setLogger(this.logger);
 	this.gba.doStep = function () { return self.testBreakpoints() };
+}
+
+Console.MAX_LOG_ENTRIES = 1000;
+
+Console.prototype.restoreLogger = function() {
+	if (!this.gba) {
+		return;
+	}
+	if (this.gba.log === this.logger && typeof this.gba.setLogger === 'function') {
+		this.gba.setLogger(this.previousLogger);
+	}
+	this.gba.logLevel = this.previousLogLevel;
+}
+
+Console.prototype.stopDebuggerLoop = function() {
+	this.stillRunning = false;
+	this.runGeneration = (this.runGeneration || 0) + 1;
 }
 
 Console.prototype.updateGPRs = function() {
@@ -91,6 +111,9 @@ Console.prototype.log = function(level, message) {
 		break;
 	}
 	this.logQueue.push(message);
+	if (this.logQueue.length > Console.MAX_LOG_ENTRIES) {
+		this.logQueue.splice(0, this.logQueue.length - Console.MAX_LOG_ENTRIES);
+	}
 	if (level == this.gba.LOG_ERROR) {
 		this.pause();
 	}
@@ -101,10 +124,15 @@ Console.prototype.log = function(level, message) {
 
 Console.prototype.flushLog = function() {
 	var doScroll = this.ul.scrollTop == this.ul.scrollHeight - this.ul.offsetHeight;
-	while (this.logQueue.length) {
+	var pending = this.logQueue;
+	this.logQueue = [];
+	for (var i = 0; i < pending.length; ++i) {
 		var entry = document.createElement('li');
-		entry.textContent = this.logQueue.shift();
+		entry.textContent = pending[i];
 		this.ul.appendChild(entry);
+		while (this.ul.children.length > Console.MAX_LOG_ENTRIES) {
+			this.ul.removeChild(this.ul.firstChild);
+		}
 	}
 	if (doScroll) {
 		var ul = this.ul;
@@ -128,15 +156,35 @@ Console.prototype.update = function() {
 	this.updateCPSR();
 	this.memory.refreshAll();
 	if (this.activeView) {
+		this.syncRenderViews();
 		this.activeView.redraw();
+	}
+}
+
+Console.prototype.syncRenderViews = function() {
+	var renderPath = this.gba && this.gba.video && this.gba.video.renderPath;
+	if (!renderPath) {
+		return;
+	}
+	if (this.paletteView) {
+		this.paletteView.palette = renderPath.palette;
+	}
+	if (this.tileView) {
+		this.tileView.vram = renderPath.vram;
+		this.tileView.palette = renderPath.palette;
 	}
 }
 
 Console.prototype.setView = function(view) {
 	var container = document.getElementById('debugViewer');
+	var tileControls = document.getElementById('tileViewControls');
+	if (tileControls) {
+		tileControls.hidden = view !== this.tileView;
+	}
 	while (container.hasChildNodes()) {
 		container.removeChild(container.lastChild);
 	}
+	this.syncRenderViews();
 	if (view) {
 		view.insertChildren(container);
 		view.redraw();
@@ -162,7 +210,7 @@ Console.prototype.pollGamepadInput = function(force) {
 }
 
 Console.prototype.step = function(pollGamepadInput, keepRunning) {
-	if (this.stillRunning && !keepRunning) {
+	if (!keepRunning && (this.stillRunning || this.gba.running)) {
 		this.pause();
 	}
 	try {
@@ -183,6 +231,9 @@ Console.prototype.step = function(pollGamepadInput, keepRunning) {
 Console.prototype.runVisible = function() {
 	if (this.stillRunning) {
 		return;
+	}
+	if (this.gba.running) {
+		this.pause();
 	}
 
 	this.stillRunning = true;
@@ -231,6 +282,9 @@ Console.prototype.runFrame = function() {
 	if (this.stillRunning) {
 		return;
 	}
+	if (this.gba.running) {
+		this.pause();
+	}
 
 	this.stillRunning = true;
 	var generation = ++this.runGeneration;
@@ -273,7 +327,16 @@ Console.prototype.pause = function() {
 
 Console.prototype.breakpointHit = function() {
 	this.pause();
-	this.log(this.gba.LOG_DEBUG, 'Hit breakpoint at ' + hex(this.cpu.gprs[this.cpu.PC]));
+	this.log(
+		this.gba.LOG_DEBUG,
+		'Hit breakpoint at ' + hex(this.currentInstructionAddress())
+	);
+}
+
+Console.prototype.currentInstructionAddress = function() {
+	// R15 points one instruction-width beyond the instruction about to execute.
+	var width = this.cpu.instructionWidth || (this.cpu.execMode ? 2 : 4);
+	return (this.cpu.gprs[this.cpu.PC] - width) >>> 0;
 }
 
 Console.prototype.addBreakpoint = function(addr) {
@@ -310,7 +373,7 @@ Console.prototype.addBreakpoint = function(addr) {
 }
 
 Console.prototype.testBreakpoints = function() {
-	var address = this.cpu.gprs[this.cpu.PC] >>> 0;
+	var address = this.currentInstructionAddress();
 	if (this.skipBreakpointAddress === address) {
 		// Keep the one-shot resume marker until the frame gate actually allows
 		// an instruction to execute. A vblank at this exact address must not
@@ -330,7 +393,7 @@ Console.prototype.testBreakpoints = function() {
 };
 
 Console.prototype.shouldStopAtBreakpoint = function() {
-	var address = this.cpu.gprs[this.cpu.PC] >>> 0;
+	var address = this.currentInstructionAddress();
 	if (this.skipBreakpointAddress === address) {
 		return false;
 	}
@@ -527,6 +590,8 @@ function TileViewer(vram, palette) {
 	this.BG_MAP_WIDTH = 256;
 	this.vram = vram;
 	this.palette = palette;
+	this.colorDepth = 4;
+	this.tileSource = 'bg';
 
 	this.view = document.createElement('canvas');
 	this.view.setAttribute('class', 'tileView');
@@ -536,15 +601,65 @@ function TileViewer(vram, palette) {
 	this.activePalette = 0;
 }
 
+TileViewer.prototype.setColorDepth = function(colorDepth) {
+	colorDepth = Number(colorDepth);
+	if (colorDepth !== 4 && colorDepth !== 8) {
+		return false;
+	}
+	this.colorDepth = colorDepth;
+	this.updateViewSize();
+	this.redraw();
+	return true;
+};
+
+TileViewer.prototype.setSource = function(tileSource) {
+	if (tileSource !== 'bg' && tileSource !== 'obj') {
+		return false;
+	}
+	this.tileSource = tileSource;
+	this.updateViewSize();
+	this.redraw();
+	return true;
+};
+
+TileViewer.prototype.sourceOffset = function() {
+	if (this.tileSource !== 'obj') {
+		return 0;
+	}
+	var mode = this.vram.video && this.vram.video.backgroundMode;
+	return mode >= 3 && mode <= 5 ? 0x14000 : 0x10000;
+};
+
+TileViewer.prototype.updateViewSize = function() {
+	var tileBytes = this.colorDepth === 8 ? 64 : 32;
+	var availableBytes = this.tileSource === 'obj'
+		? 0x18000 - this.sourceOffset()
+		: 0x10000;
+	var tileCount = availableBytes / tileBytes;
+	this.view.height = Math.ceil(tileCount / (this.BG_MAP_WIDTH / 8)) * 8;
+};
+
+TileViewer.prototype.setPalette = function(palette) {
+	palette = Number(palette);
+	if (!Number.isInteger(palette) || palette < 0 || palette > 15) {
+		return false;
+	}
+	this.activePalette = palette;
+	if (this.colorDepth === 4) {
+		this.redraw();
+	}
+	return true;
+};
+
 TileViewer.prototype.insertChildren = function(container) {
 	container.appendChild(this.view);
 };
 
 TileViewer.prototype.redraw = function() {
 	var context = this.view.getContext('2d');
-	var data = context.createImageData(this.BG_MAP_WIDTH, 512);
+	var data = context.createImageData(this.BG_MAP_WIDTH, this.view.height);
 	var t = 0;
-	for (var y = 0; y < 512; y += 8) {
+	for (var y = 0; y < this.view.height; y += 8) {
 		for (var x = 0; x < this.BG_MAP_WIDTH; x += 8) {
 			this.drawTile(data.data, t, this.activePalette, x + y * this.BG_MAP_WIDTH, this.BG_MAP_WIDTH);
 			++t;
@@ -554,14 +669,20 @@ TileViewer.prototype.redraw = function() {
 };
 
 TileViewer.prototype.drawTile = function(data, tile, palette, offset, stride) {
+	var colorDepth = this.colorDepth;
+	var paletteOffset = this.tileSource === 'obj' ? 0x200 : 0;
+	if (colorDepth === 4) {
+		paletteOffset += palette << 5;
+	}
+	var memOffset = this.sourceOffset() + (colorDepth === 8 ? tile << 6 : tile << 5);
 	for (var j = 0; j < 8; ++j) {
-		var memOffset = tile << 5;
-		memOffset |= j << 2;
-
-		var row = this.vram.load32(memOffset);
+		var rowOffset = memOffset + (j << 3);
+		var row = colorDepth === 4 ? this.vram.load32(rowOffset) : 0;
 		for (var i = 0; i < 8; ++i) {
-			var index = (row >> (i << 2)) & 0xF;
-			var color = this.palette.loadU16((index << 1) + (palette << 5));
+			var index = colorDepth === 8
+				? this.vram.loadU8(rowOffset + i)
+				: (row >> (i << 2)) & 0xF;
+			var color = this.palette.loadU16((index << 1) + paletteOffset);
 			var r = (color & 0x001F) << 3;
 			var g = (color & 0x03E0) >> 2;
 			var b = (color & 0x7C00) >> 7;

@@ -165,6 +165,30 @@
 		});
 	}
 
+	function restoreGbaState(gba, state) {
+		if (typeof gba.restoreState === "function") {
+			return gba.restoreState(state);
+		}
+		var previous = gba.freeze();
+		try {
+			return gba.defrost(state);
+		} catch (error) {
+			try {
+				gba.defrost(previous);
+			} catch (rollbackError) {
+				if (error && typeof error === "object") {
+					try {
+						error.rollbackError = rollbackError;
+						error.stateRestoreRollbackFailed = true;
+					} catch (ignored) {
+						// Keep the original restore failure intact.
+					}
+				}
+			}
+			throw error;
+		}
+	}
+
 	function GameBoyAdvanceStateStore(indexedDB) {
 		try {
 			this.indexedDB = indexedDB || global.indexedDB;
@@ -375,8 +399,8 @@
 					throw makeError("The loaded game changed before the state could be restored");
 				}
 				self.pause();
+				restoreGbaState(self.gba, loaded.state);
 				restoreStarted = true;
-				self.gba.defrost(loaded.state);
 				return loaded.record;
 			})
 			.then(
@@ -389,6 +413,7 @@
 				function (error) {
 					if (
 						!restoreStarted &&
+						!(error && error.stateRestoreRollbackFailed) &&
 						wasRunning &&
 						self.currentCart() === cart
 					) {
@@ -500,15 +525,16 @@
 					throw makeError("The loaded game changed before the state could be restored");
 				}
 				self.pause();
+				var stateBlob = self.serializer.serialize(loaded.state);
+				restoreGbaState(self.gba, loaded.state);
 				restoreStarted = true;
-				self.gba.defrost(loaded.state);
 				var record = {
 					key: self.key(loaded.gameId, slot),
 					gameId: loaded.gameId,
 					romTitle: loaded.romTitle,
 					slot: slot,
 					savedAt: loaded.savedAt,
-					stateBlob: self.serializer.serialize(loaded.state)
+					stateBlob: stateBlob
 				};
 				return self.store.put(record).then(
 					function () {
@@ -531,6 +557,7 @@
 				function (error) {
 					if (
 						!restoreStarted &&
+						!(error && error.stateRestoreRollbackFailed) &&
 						wasRunning &&
 						self.currentCart() === cart
 					) {

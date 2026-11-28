@@ -174,6 +174,7 @@ class GameBoyAdvanceAudio {
 		return this._masterEnable !== false;
 	}
 	set masterEnable(enabled) {
+		var wasEnabled = this.masterEnable;
 		this._masterEnable = !!enabled;
 		if (this.workletNode) {
 			// Muting discards queued output so unmuting does not replay stale audio.
@@ -186,6 +187,10 @@ class GameBoyAdvanceAudio {
 				generation: this.workletGeneration,
 				ratio: this.resampleRatio
 			});
+		} else if (wasEnabled !== this._masterEnable) {
+			// ScriptProcessor output does not consume the ring while muted. Resume
+			// at the current producer position instead of replaying overwritten audio.
+			this.outputPointer = this.samplePointer;
 		}
 	}
 	initializeAudioOutput() {
@@ -538,11 +543,26 @@ class GameBoyAdvanceAudio {
 			}
 
 			if (cycles >= this.nextSample) {
-				this.sample();
-				this.nextSample += this.sampleInterval;
+				if ((!this.buffers || !this.masterEnable) && this.sampleInterval > 0) {
+					// With no consumer, samples have no waveform side effects. Skip all
+					// due slots at once while keeping the ring and clock in sync; channel
+					// and FIFO events above still run at their own times.
+					var samples =
+						Math.floor(
+							(cycles - this.nextSample) / this.sampleInterval
+						) + 1;
+					this.samplePointer =
+						(this.samplePointer + samples) & this.sampleMask;
+					this.nextSample += samples * this.sampleInterval;
+				} else {
+					this.sample();
+					this.nextSample += this.sampleInterval;
+				}
 			}
 
-			this.nextEvent = Math.ceil(this.nextEvent);
+			if (this.nextEvent % 1) {
+				this.nextEvent = Math.ceil(this.nextEvent);
+			}
 		}
 	}
 	clockChannel4() {
@@ -1134,60 +1154,71 @@ class GameBoyAdvanceAudio {
 		}
 	}
 	sample() {
+		if (!this.buffers || !this.masterEnable) {
+			// Without an output consumer, mixing is wasted work. Keep advancing the
+			// producer position so unmuting starts from current audio time.
+			this.samplePointer = (this.samplePointer + 1) & this.sampleMask;
+			return;
+		}
+
 		var sampleLeft = 0;
 		var sampleRight = 0;
 		var sample;
 		var channel;
+		var enabledLeft = this.enabledLeft;
+		var enabledRight = this.enabledRight;
 
-		channel = this.squareChannels[0];
-		if (channel.playing) {
-			sample = channel.sample * this.soundRatio * this.PSG_MAX;
-			if (this.enabledLeft & 0x1) {
-				sampleLeft += sample;
+		if (enabledLeft || enabledRight) {
+			channel = this.squareChannels[0];
+			if (channel.playing) {
+				sample = channel.sample * this.soundRatio * this.PSG_MAX;
+				if (enabledLeft & 0x1) {
+					sampleLeft += sample;
+				}
+				if (enabledRight & 0x1) {
+					sampleRight += sample;
+				}
 			}
-			if (this.enabledRight & 0x1) {
-				sampleRight += sample;
-			}
-		}
 
-		channel = this.squareChannels[1];
-		if (channel.playing) {
-			sample = channel.sample * this.soundRatio * this.PSG_MAX;
-			if (this.enabledLeft & 0x2) {
-				sampleLeft += sample;
+			channel = this.squareChannels[1];
+			if (channel.playing) {
+				sample = channel.sample * this.soundRatio * this.PSG_MAX;
+				if (enabledLeft & 0x2) {
+					sampleLeft += sample;
+				}
+				if (enabledRight & 0x2) {
+					sampleRight += sample;
+				}
 			}
-			if (this.enabledRight & 0x2) {
-				sampleRight += sample;
-			}
-		}
 
-		if (this.playingChannel3) {
-			sample =
-				this.channel3Sample *
-				this.soundRatio *
-				this.channel3Volume *
-				this.PSG_MAX;
-			if (this.enabledLeft & 0x4) {
-				sampleLeft += sample;
+			if (this.playingChannel3) {
+				sample =
+					this.channel3Sample *
+					this.soundRatio *
+					this.channel3Volume *
+					this.PSG_MAX;
+				if (enabledLeft & 0x4) {
+					sampleLeft += sample;
+				}
+				if (enabledRight & 0x4) {
+					sampleRight += sample;
+				}
 			}
-			if (this.enabledRight & 0x4) {
-				sampleRight += sample;
-			}
-		}
 
-		if (this.playingChannel4) {
-			sample = this.channel4.sample * this.soundRatio * this.PSG_MAX;
-			if (this.enabledLeft & 0x8) {
-				sampleLeft += sample;
+			if (this.playingChannel4) {
+				sample = this.channel4.sample * this.soundRatio * this.PSG_MAX;
+				if (enabledLeft & 0x8) {
+					sampleLeft += sample;
+				}
+				if (enabledRight & 0x8) {
+					sampleRight += sample;
+				}
 			}
-			if (this.enabledRight & 0x8) {
-				sampleRight += sample;
-			}
+
+			// SOUNDCNT_L applies only to the PSG mix; Direct Sound bypasses it.
+			sampleLeft *= this.masterVolumeLeft + 1;
+			sampleRight *= this.masterVolumeRight + 1;
 		}
-		// SOUNDCNT_L applies independently to the PSG mix; Direct Sound is
-		// controlled by SOUNDCNT_H and must bypass these volume multipliers.
-		sampleLeft *= this.masterVolumeLeft + 1;
-		sampleRight *= this.masterVolumeRight + 1;
 
 		if (this.enableChannelA) {
 			sample = this.fifoASample * this.FIFO_MAX * this.ratioChannelA;
@@ -1214,10 +1245,8 @@ class GameBoyAdvanceAudio {
 		sampleLeft = Math.max(Math.min(sampleLeft, 1), -1);
 		sampleRight *= this.masterVolume / this.SOUND_MAX;
 		sampleRight = Math.max(Math.min(sampleRight, 1), -1);
-		if (this.buffers) {
-			this.buffers[0][samplePointer] = sampleLeft;
-			this.buffers[1][samplePointer] = sampleRight;
-		}
+		this.buffers[0][samplePointer] = sampleLeft;
+		this.buffers[1][samplePointer] = sampleRight;
 		this.samplePointer = (samplePointer + 1) & this.sampleMask;
 	}
 	audioProcess(audioProcessingEvent) {

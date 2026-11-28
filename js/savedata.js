@@ -243,8 +243,10 @@ class FlashSavedata extends MemoryView {
 		this.busyUntil = cycles + duration;
 		if (updateBusySector !== false) {
 			this.busySector = (offset & 0xffff) >> 12;
-			this.busyBank = this.bank === this.bank1 ? 1 : 0;
+		} else {
+			this.busySector = -1;
 		}
+		this.busyBank = this.bank === this.bank1 ? 1 : 0;
 		this.lastObservedCycle = cycles;
 	}
 	isFlashBusy(offset) {

@@ -69,12 +69,14 @@ function runBenchmark(options) {
 	const validated = validateOptions(options);
 	const passes = [];
 	const frameTimes = [];
+	const frameCpuTimes = [];
 	const stepTimes = [];
 	const renderTimes = [];
 	const stepOutsideRendererTimes = [];
 	const frameOverheadTimes = [];
 	const cyclesPerFrame = [];
 	const scanlinesPerFrame = [];
+	const romSetupTimes = [];
 	for (let repeat = 0; repeat < validated.repeats; ++repeat) {
 		const result = runHeadlessRom({
 			rom: options.rom,
@@ -95,12 +97,14 @@ function runBenchmark(options) {
 			return Math.max(0, stepMs - profile.softwareRenderMs[index]);
 		});
 		appendAll(frameTimes, profile.emulationFrameMs);
+		appendAll(frameCpuTimes, profile.emulationFrameCpuMs);
 		appendAll(stepTimes, profile.emulationStepMs);
 		appendAll(renderTimes, profile.softwareRenderMs);
 		appendAll(stepOutsideRendererTimes, stepOutsideRenderer);
 		appendAll(frameOverheadTimes, profile.frameOverheadMs);
 		appendAll(cyclesPerFrame, profile.cyclesPerFrame);
 		appendAll(scanlinesPerFrame, profile.renderedScanlinesPerFrame);
+		romSetupTimes.push(profile.romSetupMs);
 		passes.push({
 			repeat: repeat + 1,
 			framebufferSha256: hashBuffer(result.framebuffer),
@@ -126,6 +130,8 @@ function runBenchmark(options) {
 		cpuCyclesConsistent: cycleTotals.length === 1,
 		samples: {
 			emulationFrameMs: summarize(frameTimes),
+			emulationFrameCpuMs: summarize(frameCpuTimes),
+			romSetupMs: summarize(romSetupTimes),
 			emulationStepMs: summarize(stepTimes),
 			softwareRenderMs: summarize(renderTimes),
 			emulationStepOutsideSoftwareRendererMs: summarize(stepOutsideRendererTimes),

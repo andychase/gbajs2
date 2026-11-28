@@ -1,13 +1,22 @@
+var stateSlotStatusRequest = 0;
+
 function stateSlotNumber() {
 	var select = document.getElementById("state-slot-number");
 	return select ? parseInt(select.value, 10) || 1 : 1;
 }
 
-function stateSlotMessage(message) {
+function stateSlotMessage(message, requestId) {
+	if (requestId === undefined) {
+		requestId = ++stateSlotStatusRequest;
+	}
+	if (requestId !== stateSlotStatusRequest) {
+		return false;
+	}
 	var status = document.getElementById("state-slot-status");
 	if (status) {
 		status.textContent = message;
 	}
+	return true;
 }
 
 function stateSlotErrorMessage(error) {
@@ -57,26 +66,33 @@ function setStateSlotBusy(busy, operation) {
 }
 
 function refreshStateSlotStatus() {
+	var requestId = ++stateSlotStatusRequest;
 	if (!stateSlots || !gba || !gba.hasRom()) {
-		stateSlotMessage("载入游戏后，可在这里保存和载入 9 个状态槽位。");
+		stateSlotMessage("载入游戏后，可在这里保存和载入 9 个状态槽位。", requestId);
 		return Promise.resolve(null);
 	}
 	var slot = stateSlotNumber();
-	stateSlotMessage("正在读取槽位 " + slot + "…");
+	stateSlotMessage("正在读取槽位 " + slot + "…", requestId);
 	return stateSlots
 		.get(slot)
 		.then(function (record) {
+			if (requestId !== stateSlotStatusRequest || slot !== stateSlotNumber()) {
+				return null;
+			}
 			if (!record) {
-				stateSlotMessage("槽位 " + slot + " 为空。");
+				stateSlotMessage("槽位 " + slot + " 为空。", requestId);
 				return null;
 			}
 			stateSlotMessage(
-				"槽位 " + slot + " · " + new Date(record.savedAt).toLocaleString()
+				"槽位 " + slot + " · " + new Date(record.savedAt).toLocaleString(),
+				requestId
 			);
 			return record;
 		})
 		.catch(function (error) {
-			stateSlotMessage(stateSlotErrorMessage(error));
+			if (requestId === stateSlotStatusRequest && slot === stateSlotNumber()) {
+				stateSlotMessage(stateSlotErrorMessage(error), requestId);
+			}
 			return null;
 		});
 }

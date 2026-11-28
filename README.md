@@ -24,6 +24,7 @@ See the [issues page](https://github.com/andychase/gbajs2/issues) for feature su
 * Save games
 * Nine per-ROM save-state slots with portable state-file export and import
 * A separate visual debugger for CPU, memory, graphics, logs, and snapshots
+* Experimental same-browser, same-origin local GBA cable-link play
 * Optional local loading of a full 16 KiB GBA BIOS for BIOS services
 
 Connect a standard-layout gamepad and press a button once so the browser can
@@ -42,6 +43,24 @@ gamepad support, so the games remain playable without it. Tilt games use the
 left stick's horizontal and vertical axes.
 When a Boktai game is loaded, the game panel shows a virtual sunlight slider;
 the setting is saved per product code and defaults to no light.
+
+### Local link play
+
+Open **本机多人连接** in two tabs served from the same address. Load the exact
+same ROM in each tab, use one room code, and give each tab a different player
+number. Multiplayer SIO mode supports two to four tabs, with player 1 providing
+the clock. Normal 8-bit and 32-bit serial modes support a two-tab pair; the tab
+that selects the internal clock drives that transfer. Keep both game tabs
+visible and running while connected. This experimental transport uses the
+browser's local `BroadcastChannel` and does not connect different devices over
+the Internet. UART mode also supports a point-to-point pair of tabs when both
+use matching baud, data-bit, and parity settings; its CTS signal pauses a
+sender while the receiver is full. UART and the other link modes remain
+experimental, and do not connect different devices or physical serial hardware.
+The Wireless Adapter is not supported. An internal-clock transfer times out if
+its peer does not answer. An external-clock unit continues waiting until another
+instance supplies the clock, matching cable behavior. With no compatible peer,
+internally clocked transfers use standalone behavior.
 
 ### Battery saves
 
@@ -64,19 +83,29 @@ battery data after confirmation; later game writes can create a new save.
 The same panel can import a multi-save `.export` package made by IodineGBA or
 export the loaded game in that format. Choose which packaged save to apply,
 then confirm that it belongs to the current game before replacing its battery
-data.
+data. If the browser refuses a battery-save write, the emulator keeps the
+progress in the active game and retries while it is running. Resetting or
+switching games is blocked until the save succeeds, so continue the game or
+export the current save before trying again. Before leaving the page, the
+browser is asked to keep the emulator open if the final save attempt fails.
 
 ### Save states
 
 After loading a game, open **状态存档 · 9 个槽位** in the game panel to save or restore
 one of nine browser-local slots. State files can be exported for backup and
-imported only into the matching ROM. These snapshots are separate from battery
-saves such as `.sav` files.
+imported only into the matching ROM. State files are distinct from `.sav`
+exports, but a snapshot includes SRAM, Flash, or EEPROM data; restoring one also
+rewinds the in-game save data. The browser's battery save follows the restored
+state. Snapshots also retain in-progress cartridge RTC, gyro, light-sensor, and
+tilt-sensor state so peripheral input resumes with the rest of the game.
 
 ### Visual debugger
 
 Load a game and choose **调试器** in the game panel. The debugger opens in a
-separate window and connects to the running emulator.
+separate window and connects to the running emulator. Under **图形查看**, choose
+**图块** to inspect background or sprite VRAM, switch between 4bpp and 8bpp, and
+select one of the 16 palettes for 4bpp data. The viewer shows raw tiles rather
+than rebuilding the game's tile maps.
 
 ## Development
 

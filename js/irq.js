@@ -898,6 +898,10 @@ class GameBoyAdvanceInterruptHandler {
 				// Halt
 				this.halt();
 				break;
+			case 0x03:
+				// Stop
+				this.stop();
+				break;
 			case 0x05:
 				// VBlankIntrWait
 				this.cpu.gprs[0] = 1;
