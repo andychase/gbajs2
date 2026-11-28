@@ -189,11 +189,14 @@ playthrough checks for save chips, audio, timing, and cartridge peripherals.
 gbajs2 can exchange GBA multiplayer-mode, normal 8/32-bit SIO, and UART data
 between tabs with the same browser origin. Multiplayer mode accepts two to four
 instances; normal serial mode is a point-to-point pair whose internal-clock
-instance drives the transfer; UART mode is also a point-to-point pair and
-requires matching baud, data-bit, and parity settings. UART CTS pauses the
-sender when the receiver cannot accept another byte. All paths validate full
-ROM fingerprints and player IDs, but remain experimental and have unit-level
-transport coverage only; they have not been validated with physical hardware.
+instance drives the transfer. Normal SIO exposes a matching external-clock
+peer's ready signal through the SI status bit; the slave's baud selection is
+ignored while it uses the master's external clock. UART mode is also a
+point-to-point pair and requires matching baud, data-bit, and parity settings.
+UART CTS pauses the sender when the receiver cannot accept another byte. All
+paths validate full ROM fingerprints and player IDs, but remain experimental
+and have unit-level transport coverage only; they have not been validated with
+physical hardware.
 Cross-device networking and the Wireless Adapter are unsupported. mGBA lists
 link cable support as partial and has a dedicated lockstep implementation, so
 broader link coverage remains a compatibility gap

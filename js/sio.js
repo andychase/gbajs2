@@ -309,8 +309,16 @@ class GameBoyAdvanceSIO {
 				var io = this.core.io;
 				var control = io.registers[io.SIOCNT >> 1];
 				value |= control & 0x400b;
-				// An unconnected input data terminal is pulled high.
-				value |= 0x0004;
+				// SI samples the other unit's SO line. An unconnected line is
+				// pulled high; a linked external-clock peer pulls SO low while
+				// waiting for the master's transfer start.
+				if (
+					!this.linkLayer ||
+					typeof this.linkLayer.isNormalPeerReady != "function" ||
+					!this.linkLayer.isNormalPeerReady(this.mode)
+				) {
+					value |= 0x0004;
+				}
 				if (this.normal.busy) {
 					value |= 0x0080;
 				}

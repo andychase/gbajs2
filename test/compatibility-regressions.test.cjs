@@ -5594,6 +5594,87 @@ test("local link exchanges normal 8-bit and 32-bit serial data at both baud rate
 	}
 });
 
+test("normal SIO exposes slave readiness and ignores its external-clock baud setting", async () => {
+	const network = createLocalLinkHarness();
+	const master = network.makeCore(0, "normal-ready-room", "rom-normal-ready");
+	const slave = network.makeCore(1, "normal-ready-room", "rom-normal-ready");
+	await master.link.connect();
+	await slave.link.connect();
+	master.sio.setMode(master.sio.SIO_NORMAL_8);
+	slave.sio.setMode(slave.sio.SIO_NORMAL_8);
+	assert.equal(master.sio.readSIOCNT() & 0x0004, 0x0004, "idle SI is pulled high");
+
+	master.io.registers[master.io.SIODATA8 >> 1] = 0xa5;
+	slave.io.registers[slave.io.SIODATA8 >> 1] = 0x3c;
+	// The slave selects 256 kHz, but its external clock comes from the master's
+	// 2 MHz clock. Starting the slave transfer also pulls the master's SI low.
+	slave.sio.writeSIOCNT(0x4000 | 0x0080);
+	assert.equal(master.sio.readSIOCNT() & 0x0004, 0);
+	master.link.now = () => 2001;
+	assert.equal(master.sio.readSIOCNT() & 0x0004, 0x0004, "stale readiness expires");
+	master.link.now = () => 1000;
+	master.sio.writeSIOCNT(0x4000 | 0x0080 | 0x0002 | 0x0001);
+	assert.equal(master.sio.nextEvent, 500 + 8 * 8);
+	assert.equal(slave.sio.nextEvent, master.sio.nextEvent);
+
+	master.core.cpu.cycles = master.sio.nextEvent;
+	slave.core.cpu.cycles = slave.sio.nextEvent;
+	master.sio.updateTimers();
+	slave.sio.updateTimers();
+	assert.equal(master.io.registers[master.io.SIODATA8 >> 1], 0x3c);
+	assert.equal(slave.io.registers[slave.io.SIODATA8 >> 1], 0xa5);
+	assert.equal(
+		master.sio.readSIOCNT() & 0x0004,
+		0x0004,
+		"SI returns high after the transfer"
+	);
+
+	master.link.disconnect();
+	slave.link.disconnect();
+	assert.equal(network.timers.size, 0);
+	assert.equal(network.intervals.size, 0);
+});
+
+test("normal master retries when a differently configured external-clock peer becomes ready", async () => {
+	const network = createLocalLinkHarness();
+	const master = network.makeCore(0, "normal-late-ready-room", "rom-normal-late-ready");
+	const slave = network.makeCore(1, "normal-late-ready-room", "rom-normal-late-ready");
+	await master.link.connect();
+	await slave.link.connect();
+	master.sio.setMode(master.sio.SIO_NORMAL_8);
+	slave.sio.setMode(slave.sio.SIO_NORMAL_8);
+	master.io.registers[master.io.SIODATA8 >> 1] = 0xa5;
+	slave.io.registers[slave.io.SIODATA8 >> 1] = 0x3c;
+
+	// The master starts before the slave arms its external-clock receiver. The
+	// first start message is ignored; the later ready message must retry it even
+	// though the slave's local baud selection differs from the master's.
+	master.sio.writeSIOCNT(0x4000 | 0x0080 | 0x0002 | 0x0001);
+	const round = master.link.pendingNormalRound;
+	assert.ok(round);
+	assert.equal(slave.sio.normal.busy, false);
+	assert.equal(round.peerSend, null);
+
+	slave.sio.writeSIOCNT(0x4000 | 0x0080);
+	assert.equal(slave.sio.normal.busy, true);
+	assert.equal(round.peerSend, 0x3c);
+
+	master.core.cpu.cycles = master.sio.nextEvent;
+	slave.core.cpu.cycles = slave.sio.nextEvent;
+	master.sio.updateTimers();
+	slave.sio.updateTimers();
+	assert.equal(master.io.registers[master.io.SIODATA8 >> 1], 0x3c);
+	assert.equal(slave.io.registers[slave.io.SIODATA8 >> 1], 0xa5);
+	assert.equal(master.sio.normal.busy, false);
+	assert.equal(slave.sio.normal.busy, false);
+	assert.equal(master.sio.readSIOCNT() & 0x0004, 0x0004, "SI returns high after the transfer");
+
+	master.link.disconnect();
+	slave.link.disconnect();
+	assert.equal(network.timers.size, 0);
+	assert.equal(network.intervals.size, 0);
+});
+
 test("normal SIO link cancellation clears both sides and timeout completes a missing peer", async () => {
 	const network = createLocalLinkHarness();
 	const master = network.makeCore(0, "normal-edge-room", "rom-normal-edge");

@@ -593,6 +593,29 @@
 		);
 	};
 
+	LocalLink.prototype.isNormalPeerReady = function (mode) {
+		if (
+			mode !== this.sio.SIO_NORMAL_8 &&
+			mode !== this.sio.SIO_NORMAL_32
+		) {
+			return false;
+		}
+		var now = this.now();
+		var ready = false;
+		this.normalReadyPeers.forEach(function (entry, sessionId) {
+			var peer = this.peers.get(sessionId);
+			if (
+				peer &&
+				!this.conflicts.has(sessionId) &&
+				entry.mode === mode &&
+				now - entry.lastSeen <= TRANSFER_TIMEOUT_MS
+			) {
+				ready = true;
+			}
+		}, this);
+		return ready;
+	};
+
 	LocalLink.prototype.sendNormalReady = function (targetSessionId) {
 		if (
 			!this.sio ||
@@ -679,8 +702,7 @@
 			if (
 				ready &&
 				this.now() - ready.lastSeen <= TRANSFER_TIMEOUT_MS &&
-				ready.mode === options.mode &&
-				ready.baud === options.baud
+				ready.mode === options.mode
 			) {
 				candidate = candidates[i];
 				break;
@@ -739,8 +761,7 @@
 			!round ||
 			!round.isMaster ||
 			round.peerSessionId !== message.sessionId ||
-			round.mode !== message.mode ||
-			round.baud !== message.baud
+			round.mode !== message.mode
 		) {
 			return;
 		}
@@ -760,7 +781,6 @@
 			message.mode !== this.sio.mode ||
 			!this.sio.normal.busy ||
 			this.sio.normal.internalClock ||
-			message.baud !== this.sio.normal.baud ||
 			!Number.isInteger(message.baud) ||
 			message.baud < 0 ||
 			message.baud > 1 ||
@@ -943,6 +963,7 @@
 			baud: round.baud,
 			value: round.masterSend
 		});
+		this.normalReadyPeers.delete(round.peerSessionId);
 		this.clearNormalRound(round);
 		if (direct && this.sio) {
 			this.sio.completeNormalTransfer(masterValue);
