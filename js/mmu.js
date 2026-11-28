@@ -488,6 +488,11 @@ class GameBoyAdvanceMMU {
 		this.memory[region] = object;
 	}
 	clear() {
+		var oldCart =
+			this.memory && this.memory[this.REGION_CART0];
+		if (oldCart && oldCart.gpio && typeof oldCart.gpio.dispose === "function") {
+			oldCart.gpio.dispose();
+		}
 		this.badMemory = new BadMemory(this, this.cpu);
 		this.noSavedata = new NoSavedata();
 		this.memory = [
@@ -559,6 +564,12 @@ class GameBoyAdvanceMMU {
 	defrost(frost) {
 		this.memory[this.REGION_WORKING_RAM].replaceData(frost.ram);
 		this.memory[this.REGION_WORKING_IRAM].replaceData(frost.iram);
+		if (this.save instanceof FlashSavedata) {
+			// Flash's short-lived busy window is not part of the save-state data.
+			// Clear it on restore so a restored CPU cycle count cannot leave reads
+			// polling against an operation that happened after the snapshot.
+			this.save.clearFlashBusy();
+		}
 		if (this.bios) {
 			this.bios.lastFetchedOpcode =
 				typeof frost.biosLastFetchedOpcode == "number"
@@ -669,6 +680,7 @@ class GameBoyAdvanceMMU {
 			var state = "";
 			var next;
 			var terminal = false;
+			var markerEnd = -1;
 			for (var i = 0xe4; i < rom.byteLength && !terminal; ++i) {
 				next = String.fromCharCode(lo.loadU8(i));
 				state += next;
@@ -707,6 +719,8 @@ class GameBoyAdvanceMMU {
 					case "SRAM_V":
 					case "SRAM_F_V":
 					case "EEPROM_V":
+						cart.saveType = state;
+						markerEnd = i + 1;
 						terminal = true;
 						break;
 					default:
@@ -714,19 +728,52 @@ class GameBoyAdvanceMMU {
 						break;
 				}
 			}
-			if (terminal) {
-				cart.saveType = state;
-				switch (state) {
+			if (cart.saveType) {
+				if (cart.saveType == "FLASH_V") {
+					// Test ROMs and multicart images may carry a generic FLASH_V
+					// marker before a more specific save-size marker. Search for
+					// those rare overrides with native byte search instead of
+					// scanning a large ROM one JavaScript character at a time.
+					var bytes = new Uint8Array(rom);
+					var hasMarker = function (marker) {
+						var firstByte = marker.charCodeAt(0);
+						var position = bytes.indexOf(firstByte, markerEnd);
+						while (position >= 0 && position + marker.length <= bytes.length) {
+							var matches = true;
+							for (var markerIndex = 1; markerIndex < marker.length; ++markerIndex) {
+								if (bytes[position + markerIndex] != marker.charCodeAt(markerIndex)) {
+									matches = false;
+									break;
+								}
+							}
+							if (matches) {
+								return true;
+							}
+							position = bytes.indexOf(firstByte, position + 1);
+						}
+						return false;
+					};
+					if (hasMarker("FLASH1M_V")) {
+						cart.saveType = "FLASH1M_V";
+					} else if (hasMarker("FLASH512_V")) {
+						cart.saveType = "FLASH512_V";
+					}
+				}
+				switch (cart.saveType) {
 					case "FLASH_V":
+						this.save = this.memory[
+							this.REGION_CART_SRAM
+						] = new FlashSavedata(this.SIZE_CART_FLASH512, true, this);
+						break;
 					case "FLASH512_V":
 						this.save = this.memory[
 							this.REGION_CART_SRAM
-						] = new FlashSavedata(this.SIZE_CART_FLASH512);
+						] = new FlashSavedata(this.SIZE_CART_FLASH512, false, this);
 						break;
 					case "FLASH1M_V":
 						this.save = this.memory[
 							this.REGION_CART_SRAM
-						] = new FlashSavedata(this.SIZE_CART_FLASH1M);
+						] = new FlashSavedata(this.SIZE_CART_FLASH1M, false, this);
 						break;
 					case "SRAM_V":
 					case "SRAM_F_V":
@@ -748,6 +795,29 @@ class GameBoyAdvanceMMU {
 			}
 		}
 
+		// mGBA identifies Goodboy Galaxy as 32 KiB SRAM with cartridge rumble.
+		// Its ROM header does not reliably advertise the save type, so use the
+		// product code to avoid exposing the game's save writes as ROM data.
+		if (cart.code === "2GBP") {
+			cart.saveType = "SRAM_V";
+			this.save = this.memory[this.REGION_CART_SRAM] = new SRAMSavedata(
+				this.SIZE_CART_SRAM
+			);
+			this.memory[this.REGION_CART_SRAM_MIRROR] = this.save;
+		}
+
+		if (
+			cart.code === "KYGJ" ||
+			cart.code === "KYGE" ||
+			cart.code === "KYGP" ||
+			cart.code === "KHPJ"
+		) {
+			if (typeof GameBoyAdvanceTiltSensor === "function") {
+				cart.tiltSensor = new GameBoyAdvanceTiltSensor(
+					this.core && this.core.keypad
+				);
+			}
+		}
 		this.cart = cart;
 		return cart;
 	}
@@ -826,6 +896,15 @@ class GameBoyAdvanceMMU {
 	}
 	load8(offset) {
 		var region = offset >>> this.BASE_OFFSET;
+		var tiltSensor = this.getTiltSensor(region);
+		if (tiltSensor) {
+			var tiltValue = tiltSensor.read(
+				this.normalizeMemoryOffset(region, offset)
+			);
+			if (tiltValue !== null) {
+				return (tiltValue << 24) >> 24;
+			}
+		}
 		return this.memory[region].load8(
 			this.normalizeMemoryOffset(region, offset)
 		);
@@ -836,21 +915,42 @@ class GameBoyAdvanceMMU {
 			// ARM7TDMI implements an odd-address LDRSH as an LDRSB.
 			return this.load8(offset);
 		}
-		return this.memory[region].load16(
-			this.normalizeMemoryOffset(region, offset & 0x00fffffe)
+		var alignedOffset = this.normalizeMemoryOffset(
+			region,
+			offset & 0x00fffffe
 		);
+		var tiltSensor = this.getTiltSensor(region);
+		if (tiltSensor) {
+			var tiltValue = tiltSensor.read(alignedOffset);
+			if (tiltValue !== null) {
+				return (tiltValue | (tiltValue << 8)) << 16 >> 16;
+			}
+		}
+		return this.memory[region].load16(alignedOffset);
 	}
 	load32(offset) {
 		var region = offset >>> this.BASE_OFFSET;
-		return this.memory[region].load32(
-			this.normalizeMemoryOffset(region, offset)
-		);
+		var maskedOffset = this.normalizeMemoryOffset(region, offset);
+		var tiltSensor = this.getTiltSensor(region);
+		if (tiltSensor) {
+			var tiltValue = tiltSensor.read(maskedOffset);
+			if (tiltValue !== null) {
+				return (tiltValue * 0x01010101) | 0;
+			}
+		}
+		return this.memory[region].load32(maskedOffset);
 	}
 	loadU8(offset) {
 		var region = offset >>> this.BASE_OFFSET;
-		return this.memory[region].loadU8(
-			this.normalizeMemoryOffset(region, offset)
-		);
+		var maskedOffset = this.normalizeMemoryOffset(region, offset);
+		var tiltSensor = this.getTiltSensor(region);
+		if (tiltSensor) {
+			var tiltValue = tiltSensor.read(maskedOffset);
+			if (tiltValue !== null) {
+				return tiltValue;
+			}
+		}
+		return this.memory[region].loadU8(maskedOffset);
 	}
 	loadU16(offset) {
 		var region = offset >>> this.BASE_OFFSET;
@@ -858,9 +958,14 @@ class GameBoyAdvanceMMU {
 			region == this.REGION_CART_SRAM ||
 			region == this.REGION_CART_SRAM_MIRROR;
 		var readOffset = saveRegion ? offset : offset & 0x00fffffe;
-		var value = this.memory[region].loadU16(
-			this.normalizeMemoryOffset(region, readOffset)
-		);
+		var maskedOffset = this.normalizeMemoryOffset(region, readOffset);
+		var tiltSensor = this.getTiltSensor(region);
+		var value = tiltSensor && tiltSensor.read(maskedOffset);
+		if (value === null || value === undefined) {
+			value = this.memory[region].loadU16(maskedOffset);
+		} else {
+			value |= value << 8;
+		}
 		// GBA LDRH keeps the odd-address bus rotation in bits 0-7 and 24-31.
 		var rotate = (offset & 1) << 3;
 		return (value >>> rotate) | (value << (32 - rotate));
@@ -868,6 +973,10 @@ class GameBoyAdvanceMMU {
 	store8(offset, value) {
 		var region = offset >>> this.BASE_OFFSET;
 		var maskedOffset = this.normalizeMemoryOffset(region, offset);
+		var tiltSensor = this.getTiltSensor(region);
+		if (tiltSensor && tiltSensor.write(maskedOffset, value)) {
+			return;
+		}
 		var memory = this.memory[region];
 		memory.store8(maskedOffset, value);
 		memory.invalidatePage(maskedOffset);
@@ -881,6 +990,10 @@ class GameBoyAdvanceMMU {
 			region,
 			saveRegion ? offset : offset & 0x00fffffe
 		);
+		var tiltSensor = this.getTiltSensor(region);
+		if (tiltSensor && tiltSensor.write(maskedOffset, value)) {
+			return;
+		}
 		var memory = this.memory[region];
 		memory.store16(maskedOffset, value);
 		memory.invalidatePage(maskedOffset);
@@ -894,10 +1007,23 @@ class GameBoyAdvanceMMU {
 			region,
 			saveRegion ? offset : offset & 0x00fffffc
 		);
+		var tiltSensor = this.getTiltSensor(region);
+		if (tiltSensor && tiltSensor.write(maskedOffset, value)) {
+			return;
+		}
 		var memory = this.memory[region];
 		memory.store32(maskedOffset, value);
 		memory.invalidatePage(maskedOffset);
 		memory.invalidatePage(maskedOffset + 2);
+	}
+	getTiltSensor(region) {
+		if (
+			region !== this.REGION_CART_SRAM &&
+			region !== this.REGION_CART_SRAM_MIRROR
+		) {
+			return null;
+		}
+		return this.cart && this.cart.tiltSensor;
 	}
 	waitPrefetch(memory) {
 		this.cpu.cycles +=

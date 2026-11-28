@@ -15,6 +15,10 @@ class GameBoyAdvanceSIO {
 	}
 	clear() {
 		this.mode = this.SIO_GPIO;
+		this.previousMode = this.SIO_GPIO;
+		// Unconnected GPIO inputs are pulled high. External link transports can
+		// override these four sampled pin levels through setGPIOInput().
+		this.gpioInput = 0x000f;
 		this.sd = false;
 
 		this.irq = false;
@@ -59,6 +63,7 @@ class GameBoyAdvanceSIO {
 				this.normal.busy = false;
 			}
 		}
+		this.previousMode = previousMode;
 		this.mode = mode;
 		if (previousMode == this.SIO_MULTI || mode == this.SIO_MULTI) {
 			this.setClockPin(!this.multiplayer.busy);
@@ -93,8 +98,23 @@ class GameBoyAdvanceSIO {
 			return (value & 0xc1f0) | (current & 0x000f);
 		}
 
-		this.core.STUB("General purpose serial not supported");
-		return value;
+		var result = value & 0x81ff;
+		var direction = (result >> 4) & 0x000f;
+		var previousSI =
+			this.previousMode == this.SIO_GPIO
+				? this.readRCNT() & 0x0004
+				: 0x0004;
+		var currentPins =
+			(result & direction) | (this.gpioInput & ~direction & 0x000f);
+		if (
+			previousSI &&
+			!(currentPins & 0x0004) &&
+			!(direction & 0x0004) &&
+			(result & 0x0100)
+		) {
+			this.raiseGPIOIRQ();
+		}
+		return result;
 	}
 	writeSIOCNT(value) {
 		switch (this.mode) {
@@ -155,7 +175,7 @@ class GameBoyAdvanceSIO {
 				// This register isn't used in general-purpose mode
 				break;
 			case this.SIO_JOYBUS:
-				this.core.STUB("JOY BUS unsupported");
+				// SIOCNT is not used by the JoyBus protocol.
 				break;
 		}
 	}
@@ -189,7 +209,7 @@ class GameBoyAdvanceSIO {
 				// This register isn't used in general-purpose mode
 				break;
 			case this.SIO_JOYBUS:
-				this.core.STUB("JOY BUS unsupported");
+				// SIOCNT is not used by the JoyBus protocol.
 				break;
 		}
 		return value;
@@ -197,12 +217,52 @@ class GameBoyAdvanceSIO {
 	readRCNT() {
 		var io = this.core.io;
 		var value = io.registers[io.RCNT >> 1];
+		if (this.mode == this.SIO_GPIO) {
+			var direction = (value >> 4) & 0x000f;
+			var pins =
+				(value & direction) |
+				(this.gpioInput & ~direction & 0x000f);
+			return (value & 0xfff0) | pins;
+		}
 		if (this.mode == this.SIO_MULTI) {
 			// The multiplayer clock pin is high while idle and low during a
 			// transfer. Several games poll RCNT directly while waiting on SIO.
 			value = (value & ~0x0001) | (this.multiplayer.busy ? 0 : 1);
 		}
 		return value;
+	}
+	setGPIOInput(value) {
+		value = value & 0x000f;
+		var previousSI =
+			this.mode == this.SIO_GPIO ? this.readRCNT() & 0x0004 : 0;
+		this.gpioInput = value;
+		if (this.mode != this.SIO_GPIO || !previousSI) {
+			return false;
+		}
+		var io = this.core && this.core.io;
+		if (!io || !io.registers) {
+			return false;
+		}
+		var control = io.registers[io.RCNT >> 1];
+		var direction = (control >> 4) & 0x000f;
+		if (
+			!(direction & 0x0004) &&
+			!(this.readRCNT() & 0x0004) &&
+			(control & 0x0100)
+		) {
+			this.raiseGPIOIRQ();
+			return true;
+		}
+		return false;
+	}
+	raiseGPIOIRQ() {
+		if (
+			this.core &&
+			this.core.irq &&
+			typeof this.core.irq.raiseIRQ == "function"
+		) {
+			this.core.irq.raiseIRQ(this.core.irq.IRQ_SIO);
+		}
 	}
 	updateTimers() {
 		if (!this.nextEvent || this.nextEvent > this.core.cpu.cycles) {
@@ -256,6 +316,7 @@ class GameBoyAdvanceSIO {
 	freeze() {
 		return {
 			mode: this.mode,
+			gpioInput: this.gpioInput,
 			sd: this.sd,
 			irq: this.irq,
 			nextEvent: this.nextEvent,
@@ -281,6 +342,9 @@ class GameBoyAdvanceSIO {
 		}
 
 		this.mode = frost.mode;
+		this.previousMode = frost.mode;
+		this.gpioInput =
+			typeof frost.gpioInput == "number" ? frost.gpioInput & 0x000f : 0x000f;
 		this.sd = frost.sd;
 		this.irq = frost.irq;
 		this.nextEvent = frost.nextEvent || 0;

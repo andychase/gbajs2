@@ -94,9 +94,10 @@ class ARMCore {
 		var pcIndex = this.PC;
 		this.step = function () {
 			var irq = this.irq;
+			var pendingHLEBIOSCalls = irq.pendingHLEBIOSCalls;
 			if (
-				irq.pendingHLEBIOSCalls &&
-				irq.pendingHLEBIOSCalls.length &&
+				pendingHLEBIOSCalls &&
+				pendingHLEBIOSCalls.length &&
 				typeof irq.resumeHLEBIOSCallIfReady == "function"
 			) {
 				if (irq.resumeHLEBIOSCallIfReady()) {
@@ -128,14 +129,19 @@ class ARMCore {
 			gprs[pcIndex] += this.instructionWidth;
 			this.conditionPassed = true;
 			instruction();
-			if (
-				irq.pendingHLEBIOSCalls &&
-				irq.pendingHLEBIOSCalls.length &&
-				typeof irq.isHLEBIOSCallBlocking == "function" &&
-				irq.isHLEBIOSCallBlocking()
-			) {
-				this.instruction = null;
-				return;
+			// Only a SWI can enqueue an HLE BIOS call. Ordinary instructions
+			// skip the queue check on this hot path.
+			if (instruction.mayStartHLEBIOSCall) {
+				pendingHLEBIOSCalls = irq.pendingHLEBIOSCalls;
+				if (
+					pendingHLEBIOSCalls &&
+					pendingHLEBIOSCalls.length &&
+					typeof irq.isHLEBIOSCallBlocking == "function" &&
+					irq.isHLEBIOSCallBlocking()
+				) {
+					this.instruction = null;
+					return;
+				}
 			}
 
 			if (!instruction.writesPC) {
@@ -204,6 +210,7 @@ class ARMCore {
 				this.gprs[15]
 			],
 			mode: this.mode,
+			execMode: this.execMode,
 			cpsrI: this.cpsrI,
 			cpsrF: this.cpsrF,
 			cpsrV: this.cpsrV,
@@ -271,6 +278,14 @@ class ARMCore {
 		this.gprs[15] = frost.gprs[15];
 
 		this.mode = frost.mode;
+		// Older snapshots did not store the ARM/Thumb execution state; keep the
+		// current decoder for those records because that state cannot be inferred.
+		if (
+			frost.execMode === this.MODE_ARM ||
+			frost.execMode === this.MODE_THUMB
+		) {
+			this.switchExecMode(frost.execMode);
+		}
 		this.cpsrI = frost.cpsrI;
 		this.cpsrF = frost.cpsrF;
 		this.cpsrV = frost.cpsrV;

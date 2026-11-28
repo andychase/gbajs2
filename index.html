@@ -4,6 +4,7 @@
 		<title>GBA.js - Game Boy Advance 模拟器</title>
 		<link rel="stylesheet" href="resources/main.css" />
 		<script src="js/util.js"></script>
+		<script src="js/state-store.js"></script>
 		<script src="js/core.js"></script>
 		<script src="js/arm.js"></script>
 		<script src="js/thumb.js"></script>
@@ -17,15 +18,31 @@
 		<script src="js/keypad.js"></script>
 		<script src="js/sio.js"></script>
 		<script src="js/savedata.js"></script>
+		<script src="js/save-store.js"></script>
+		<script src="js/iodine-save.js"></script>
 		<script src="js/gpio.js"></script>
 		<script src="js/gba.js"></script>
 		<script src="resources/xhr.js"></script>
 		<script src="resources/biosbin.js"></script>
+		<script>
+			if (new URLSearchParams(location.search).get('perf') === '1') {
+				const performanceSamplerScript = document.createElement('script');
+				performanceSamplerScript.src = 'scripts/perf-sampler.js';
+				document.head.appendChild(performanceSamplerScript);
+			}
+		</script>
 
 		<script>
 			let gba;
 			let runCommands = [];
 			let debug = null;
+			let stateSlots = null;
+			let batterySaveStore = null;
+			let iodineSaveEntries = [];
+			let iodineSaveReadToken = 0;
+			let stateSlotBusy = false;
+			let stateSlotOperation = '';
+			let fullscreenReturnFocus = null;
 
 			try {
 				gba = new GameBoyAdvance();
@@ -126,6 +143,13 @@
 					UP: '上', DOWN: '下', LEFT: '左', RIGHT: '右',
 					A: 'A', B: 'B', L: 'L', R: 'R', START: '开始', SELECT: '选择'
 				};
+				const activeGamepad = gba.keypad.gamepads.find(function (gamepad) {
+					return gamepad && gamepad.connected !== false;
+				});
+				const needsManualGamepadMapping = activeGamepad &&
+					activeGamepad.mapping !== undefined &&
+					activeGamepad.mapping !== null &&
+					activeGamepad.mapping !== 'standard';
 				for (let i = 0; i < ids.length; ++i) {
 					const id = ids[i];
 					const keyboardButton = document.getElementById('keyboard-binding-' + id);
@@ -137,7 +161,11 @@
 						: keyboardMappingLabel(gba.keypad.getKeycode(id));
 					gamepadButton.textContent = waitingForGamepad
 						? '请按下手柄按键…'
-						: gamepadMappingLabel(gba.keypad.gamepadMappings[id]);
+						: (
+							needsManualGamepadMapping && !gba.keypad.gamepadManualMappings[id]
+								? '未映射'
+								: gamepadMappingLabel(gba.keypad.gamepadMappings[id])
+						);
 					keyboardButton.setAttribute('aria-pressed', waitingForKeyboard);
 					gamepadButton.setAttribute('aria-pressed', waitingForGamepad);
 					keyboardButton.setAttribute('aria-label', '修改' + names[id] + '的键盘按键');
@@ -149,8 +177,112 @@
 				} else if (gba.keypad.remappingGamepadId) {
 					status.textContent = '请按下手柄按键或推动摇杆，再点一次可取消。';
 				} else {
-					status.textContent = '修改会自动保存在当前浏览器。';
+					status.textContent = '修改会自动保存在当前浏览器；未识别布局的手柄需逐项映射，未映射的按键不会触发游戏。';
 				}
+			}
+
+			function renderGamepadStatus(connectedCount) {
+				const status = document.getElementById('gamepad-connection-status');
+				if (!status) {
+					return;
+				}
+				const hasGamepadApi =
+					navigator &&
+					(typeof navigator.getGamepads === 'function' ||
+						typeof navigator.webkitGetGamepads === 'function');
+				if (!hasGamepadApi) {
+					status.textContent = '当前浏览器未开放手柄支持，键盘仍可使用。';
+					return;
+				}
+				if (typeof connectedCount !== 'number') {
+					connectedCount = gba && gba.keypad
+						? gba.keypad.gamepads.filter(function (gamepad) {
+							return gamepad && gamepad.connected !== false;
+						}).length
+						: 0;
+				}
+				status.textContent = connectedCount
+					? '已识别 ' + connectedCount + ' 个手柄；未识别布局需逐项映射，未映射按键不会触发游戏。'
+					: '尚未检测到手柄；连接后按任意键唤醒，键盘仍可使用。';
+			}
+
+			function renderPerformanceStatus(fps) {
+				const status = document.getElementById('frame-performance-status');
+				if (!status) {
+					return;
+				}
+				if (!Number.isFinite(fps) || fps <= 0) {
+					status.textContent = '启动游戏后显示近 60 帧的实测速度。';
+					return;
+				}
+				const targetFps = 16777216 / 280896;
+				const speedPercent = (fps / targetFps) * 100;
+				status.textContent =
+					'实测速度 ' + fps.toFixed(1) + ' FPS · ' +
+					speedPercent.toFixed(0) + '% 原速（近 60 帧平均）';
+			}
+
+			function isBoktaiProductCode(code) {
+				return [
+					'U3IJ', 'U3IE', 'U3IP', 'U32J', 'U32E', 'U32P', 'U33J'
+				].indexOf(code) !== -1;
+			}
+
+			function setBoktaiLightLevel(value, persist) {
+				if (!gba || !gba.mmu || !isBoktaiProductCode(gba.mmu.cart && gba.mmu.cart.code)) {
+					return;
+				}
+				let level = Number(value);
+				if (!Number.isFinite(level)) {
+					level = 0;
+				}
+				level = Math.max(0, Math.min(100, Math.round(level)));
+				gba.cartridgeLightLevel = level;
+				let slider = document.getElementById('boktai-light-level');
+				let output = document.getElementById('boktai-light-output');
+				if (slider) {
+					slider.value = String(level);
+				}
+				if (output) {
+					output.textContent = level === 0 ? '无光' : level + '%';
+				}
+				let cartMemory = gba.mmu.memory[ gba.mmu.REGION_CART0 ];
+				let gpio = cartMemory && cartMemory.gpio;
+				if (gpio && gpio.device && typeof gpio.device.setLightLevel === 'function') {
+					gpio.device.setLightLevel(level);
+				}
+				if (persist) {
+					try {
+						window.localStorage.setItem(
+							'gbajs2.light.' + gba.mmu.cart.code,
+							String(level)
+						);
+					} catch (error) {
+						// The current level still applies if browser storage is unavailable.
+					}
+				}
+			}
+
+			function configureBoktaiControls() {
+				let panel = document.getElementById('boktai-controls');
+				let code = gba && gba.mmu && gba.mmu.cart && gba.mmu.cart.code;
+				if (!panel || !isBoktaiProductCode(code)) {
+					if (panel) {
+						panel.hidden = true;
+					}
+					return;
+				}
+				panel.hidden = false;
+				let level = 0;
+				try {
+					let stored = window.localStorage.getItem('gbajs2.light.' + code);
+					if (stored !== null && Number.isFinite(Number(stored))) {
+						level = Math.max(0, Math.min(100, Math.round(Number(stored))));
+					}
+				} catch (error) {
+					// The default no-light level remains available without storage.
+				}
+				setBoktaiLightLevel(level, false);
 			}
 
 			function beginKeyboardRemap(keyId) {
@@ -197,17 +329,71 @@
 				}
 			}
 
+			function stateSlotExecutionController() {
+				function debuggerConsole() {
+					try {
+						return debug && debug.gbaCon ? debug.gbaCon : null;
+					} catch (error) {
+						return null;
+					}
+				}
+				return {
+					isRunning: function () {
+						let console = debuggerConsole();
+						return console
+							? !!console.stillRunning
+							: !!(gba.running && !gba.paused);
+					},
+					pause: function () {
+						let console = debuggerConsole();
+						if (console) {
+							console.pause();
+						} else {
+							gba.pause();
+						}
+					},
+					resume: function () {
+						let console = debuggerConsole();
+						if (console) {
+							console.run();
+						} else {
+							gba.runStable();
+						}
+					}
+				};
+			}
+
 			window.onload = function () {
 				if (gba && FileReader) {
+					stateSlots = new GameBoyAdvanceStateSlots(
+						gba,
+						Serializer,
+						null,
+						stateSlotExecutionController()
+					);
+					batterySaveStore = new GameBoyAdvanceSaveStore(
+						null,
+						gba.SYS_ID
+					);
+					gba.savedataStorage = batterySaveStore;
+					gba.onSavedataStored = refreshBatterySaveList;
 					gba.keypad.onMappingChange = renderInputMappings;
+					gba.keypad.onGamepadChange = function (count) {
+						renderGamepadStatus(count);
+						renderInputMappings();
+					};
+					gba.reportFPS = renderPerformanceStatus;
 					renderInputMappings();
+					renderGamepadStatus();
+					renderPerformanceStatus(null);
+					gba.keypad.pollGamepads();
+					refreshBatterySaveList();
 					let canvas = document.getElementById('screen');
 					gba.setCanvas(canvas);
 
 					gba.logLevel = gba.LOG_ERROR;
 
 					gba.setBios(biosBin);
-
 					if (!gba.audio.context) {
 						// Remove the sound box if sound isn't available
 						let soundbox = document.getElementById('sound');
@@ -280,9 +466,13 @@
 						}
 						runCommands = [];
 						let start = function () {
+							configureBoktaiControls();
 							fadeOut('preload', 'ingame');
 							fadeOut('instructions', null, true);
 							gba.runStable();
+							refreshStateSlotStatus();
+							refreshBatterySaveList();
+							refreshIodineSaveImportControls();
 						};
 						pending.then(start, start);
 					} else {
@@ -320,8 +510,12 @@
 			}
 
 			function reset() {
+				if (stateSlotBusy) {
+					return;
+				}
 				gba.pause();
 				gba.reset();
+				refreshIodineSaveImportControls();
 				let load = document.getElementById('select');
 				load.textContent = '选择游戏';
 				let crash = document.getElementById('crash');
@@ -366,13 +560,514 @@
 				});
 			}
 
+			function uploadSavedataCurrent(file, confirmationMessage) {
+				let loader = document.getElementById('saveloader-ingame');
+				if (loader) {
+					loader.value = '';
+				}
+				if (!file) {
+					return Promise.resolve(false);
+				}
+				if (!gba || !gba.hasRom()) {
+					setSavedataStatus('请先载入一个游戏。');
+					return Promise.resolve(false);
+				}
+				if (stateSlotBusy) {
+					setSavedataStatus('请先等待当前存档操作完成。');
+					return Promise.resolve(false);
+				}
+				if (!window.confirm(confirmationMessage || '导入会替换当前游戏的电池存档，继续吗？')) {
+					return Promise.resolve(false);
+				}
+
+				let execution = stateSlotExecutionController();
+				let resumeAfterImport = execution.isRunning();
+				if (resumeAfterImport) {
+					execution.pause();
+				}
+				setStateSlotBusy(true, 'savedata');
+				let pauseButton = document.getElementById('pause');
+				if (pauseButton) {
+					pauseButton.disabled = true;
+				}
+				setSavedataStatus('正在导入当前游戏的电池存档…');
+
+				return gba.loadSavedataFromFile(file)
+					.then(function (loaded) {
+						if (!loaded) {
+							setSavedataStatus('导入失败，当前游戏的存档未更改。');
+							return false;
+						}
+						setSavedataStatus(
+							gba.storeSavedata()
+								? '电池存档已导入并保存到本机。'
+								: '存档已载入，但本机自动保存失败；请导出 .sav 备份。'
+						);
+						refreshBatterySaveList();
+						return true;
+					})
+					.catch(function (error) {
+						setSavedataStatus('存档导入失败：' + (error.message || error));
+						return false;
+					})
+					.then(function (loaded) {
+						setStateSlotBusy(false);
+						let resumeError = null;
+						if (resumeAfterImport) {
+							try {
+								execution.resume();
+							} catch (error) {
+								resumeError = error;
+							}
+						}
+						if (pauseButton) {
+							pauseButton.textContent = execution.isRunning() ? '暂停' : '继续';
+						}
+						if (resumeError) {
+							setSavedataStatus('存档已处理，但游戏未能继续运行，请手动点击“继续”。');
+						}
+						return loaded;
+					});
+			}
+
 			function setSavedataStatus(message) {
 				let status = document.getElementById('savedata-status');
 				status.textContent = message;
 				status.hidden = !message;
 			}
 
+			function setIodineSaveStatus(message) {
+				let status = document.getElementById('iodine-save-status');
+				if (status) {
+					status.textContent = message;
+				}
+			}
+
+			function refreshIodineSaveImportControls() {
+				let panel = document.getElementById('iodine-save-import');
+				let selector = document.getElementById('iodine-save-select');
+				let importButton = document.getElementById('iodine-save-import-button');
+				if (!panel || !selector || !importButton) {
+					return;
+				}
+				panel.hidden = !iodineSaveEntries.length;
+				importButton.disabled = !iodineSaveEntries.length || !gba || !gba.hasRom();
+			}
+
+			function loadIodineSavePackage(file) {
+				let readToken = ++iodineSaveReadToken;
+				let loader = document.getElementById('iodine-save-file');
+				if (loader) {
+					loader.value = '';
+				}
+				iodineSaveEntries = [];
+				let selector = document.getElementById('iodine-save-select');
+				if (selector) {
+					while (selector.firstChild) {
+						selector.removeChild(selector.firstChild);
+					}
+				}
+				refreshIodineSaveImportControls();
+				if (!file) {
+					return;
+				}
+				if (file.size > 16 * 1024 * 1024) {
+					setIodineSaveStatus('存档包超过 16 MiB，已拒绝读取。');
+					return;
+				}
+				setIodineSaveStatus('正在读取 IodineGBA 存档包…');
+				let reader;
+				try {
+					reader = new FileReader();
+				} catch (error) {
+					setIodineSaveStatus('当前浏览器无法读取存档包。');
+					return;
+				}
+				reader.onload = function (event) {
+					if (readToken !== iodineSaveReadToken) {
+						return;
+					}
+					try {
+						let packageData = GameBoyAdvanceIodineSavePackage.parse(event.target.result);
+						iodineSaveEntries = packageData.blobs.filter(function (blob) {
+							return GameBoyAdvanceIodineSavePackage.isBatterySaveId(blob.id) && blob.data.length > 0;
+						});
+						if (!iodineSaveEntries.length) {
+							setIodineSaveStatus('这个存档包里没有可导入的 GBA 电池存档。');
+							refreshIodineSaveImportControls();
+							return;
+						}
+						iodineSaveEntries.forEach(function (entry, index) {
+							let option = document.createElement('option');
+							option.value = String(index);
+							let displayName = entry.id.slice(5).replace(/[^\x20-\x7e]/g, '�');
+							option.textContent = displayName + ' · ' + formatBatterySaveSize(entry.data.length);
+							selector.appendChild(option);
+						});
+						setIodineSaveStatus(
+							'找到 ' + iodineSaveEntries.length + ' 份 GBA 存档。请选择一份；它会覆盖当前载入游戏的电池存档。'
+						);
+						refreshIodineSaveImportControls();
+					} catch (error) {
+						iodineSaveEntries = [];
+						refreshIodineSaveImportControls();
+						setIodineSaveStatus('存档包无效或已损坏：' + (error.message || error));
+					}
+				};
+				reader.onerror = function () {
+					if (readToken !== iodineSaveReadToken) {
+						return;
+					}
+					iodineSaveEntries = [];
+					refreshIodineSaveImportControls();
+					setIodineSaveStatus('无法读取 IodineGBA 存档包。');
+				};
+				try {
+					reader.readAsArrayBuffer(file);
+				} catch (error) {
+					iodineSaveEntries = [];
+					refreshIodineSaveImportControls();
+					setIodineSaveStatus('无法读取 IodineGBA 存档包。');
+				}
+			}
+
+			function importSelectedIodineSave() {
+				let selector = document.getElementById('iodine-save-select');
+				let index = selector ? Number(selector.value) : -1;
+				let entry = iodineSaveEntries[index];
+				if (!entry) {
+					setIodineSaveStatus('请先选择一份有效的存档。');
+					return Promise.resolve(false);
+				}
+				if (!gba || !gba.hasRom()) {
+					setIodineSaveStatus('请先载入要导入存档的游戏。');
+					return Promise.resolve(false);
+				}
+				let sourceName = entry.id.slice(5).replace(/[^\x20-\x7e]/g, '�');
+				return uploadSavedataCurrent(
+					new Blob([entry.data], { type: 'application/octet-stream' }),
+					'将 IodineGBA 存档“' + sourceName + '”导入当前游戏，并覆盖当前游戏的电池存档？请确认所选存档属于这个游戏。'
+				).then(function (loaded) {
+					if (loaded) {
+						setIodineSaveStatus('已将“' + sourceName + '”的存档导入当前游戏。');
+					} else {
+						setIodineSaveStatus('本次未导入；当前游戏的存档没有更改。');
+					}
+					return loaded;
+				});
+			}
+
+			function downloadCurrentIodineSavePackage() {
+				if (!gba || !gba.hasRom() || !gba.mmu || !gba.mmu.cart) {
+					setIodineSaveStatus('请先载入要导出的游戏。');
+					return false;
+				}
+				let cart = gba.mmu.cart;
+				let saveView = gba.getSavedataView();
+				if (!saveView) {
+					setIodineSaveStatus('当前游戏没有可导出的电池存档。');
+					return false;
+				}
+				let typeCodes = {
+					SRAM_V: 1,
+					SRAM_F_V: 1,
+					FLASH_V: 2,
+					FLASH512_V: 2,
+					FLASH1M_V: 2,
+					EEPROM_V: 3
+				};
+				let typeCode = typeCodes[cart.saveType];
+				if (!typeCode) {
+					setIodineSaveStatus('无法识别当前游戏的存档芯片类型，未导出。');
+					return false;
+				}
+				let rom = cart.memory;
+				if (!rom || rom.byteLength < 0xb3) {
+					setIodineSaveStatus('无法读取当前游戏的 ROM 头部，未导出。');
+					return false;
+				}
+				let gameName;
+				try {
+					gameName = GameBoyAdvanceIodineSavePackage.gameNameFromRom(rom);
+				} catch (error) {
+					setIodineSaveStatus('无法读取当前游戏的 ROM 头部，未导出。');
+					return false;
+				}
+				let saveBytes = new Uint8Array(
+					saveView.buffer,
+					saveView.byteOffset,
+					saveView.byteLength
+				);
+				let packageBytes;
+				try {
+					packageBytes = GameBoyAdvanceIodineSavePackage.serialize([
+						{ id: 'SAVE_' + gameName, data: saveBytes },
+						{ id: 'SAVE_TYPE_' + gameName, data: Uint8Array.of(typeCode) }
+					]);
+				} catch (error) {
+					setIodineSaveStatus('无法生成 IodineGBA 存档包：' + (error.message || error));
+					return false;
+				}
+
+				let objectUrl = null;
+				let anchor = null;
+				let parent = null;
+				let attached = false;
+				try {
+					let blob = new Blob([packageBytes], { type: 'application/octet-stream' });
+					let urlApi = window.URL || window.webkitURL;
+					let href;
+					if (urlApi && typeof urlApi.createObjectURL === 'function') {
+						try {
+							objectUrl = urlApi.createObjectURL(blob);
+							href = objectUrl;
+						} catch (error) {
+							href = 'data:application/octet-stream;base64,' +
+								gba.encodeBase64(new DataView(packageBytes.buffer));
+						}
+					} else {
+						href = 'data:application/octet-stream;base64,' +
+							gba.encodeBase64(new DataView(packageBytes.buffer));
+					}
+					anchor = document.createElement('a');
+					let downloadCode = cart.code.replace(/[^a-zA-Z0-9_-]/g, '_') || 'game';
+					anchor.href = href;
+					anchor.download = downloadCode + '.export';
+					parent = document.body || document.documentElement;
+					if (!parent || typeof anchor.click !== 'function') {
+						throw new Error('浏览器下载功能不可用');
+					}
+					parent.appendChild(anchor);
+					attached = true;
+					anchor.click();
+					parent.removeChild(anchor);
+					attached = false;
+					if (objectUrl && urlApi && urlApi.revokeObjectURL) {
+						let savedUrl = objectUrl;
+						(window.setTimeout || setTimeout)(function () {
+							urlApi.revokeObjectURL(savedUrl);
+						}, 10000);
+						objectUrl = null;
+					}
+					setIodineSaveStatus('当前游戏已导出为 IodineGBA .export 存档包。');
+					return true;
+				} catch (error) {
+					if (attached && anchor && parent) {
+						parent.removeChild(anchor);
+					}
+					let urlApi = window.URL || window.webkitURL;
+					if (objectUrl && urlApi && urlApi.revokeObjectURL) {
+						urlApi.revokeObjectURL(objectUrl);
+					}
+					setIodineSaveStatus('无法下载 IodineGBA 存档包：' + (error.message || error));
+					return false;
+				}
+			}
+
+			function setBatterySaveStatus(message) {
+				let status = document.getElementById('battery-save-status');
+				if (status) {
+					status.textContent = message;
+				}
+			}
+
+			function formatBatterySaveSize(byteLength) {
+				if (byteLength >= 1024 * 1024) {
+					return (byteLength / (1024 * 1024)).toFixed(1) + ' MiB';
+				}
+				return Math.max(1, Math.round(byteLength / 1024)) + ' KiB';
+			}
+
+			function downloadBatterySave(code, identity) {
+				if (!batterySaveStore) {
+					setBatterySaveStatus('本机存档管理不可用。');
+					return false;
+				}
+				let objectUrl = null;
+				let anchor = null;
+				let parent = null;
+				let attached = false;
+				try {
+					let bytes = identity
+						? batterySaveStore.read(code, identity)
+						: batterySaveStore.read(code);
+					if (!bytes) {
+						throw new Error('本机没有这份存档');
+					}
+					let blob = new Blob([bytes], { type: 'application/octet-stream' });
+					let urlApi = window.URL || window.webkitURL;
+					let href;
+					if (urlApi && typeof urlApi.createObjectURL === 'function') {
+						try {
+							objectUrl = urlApi.createObjectURL(blob);
+							href = objectUrl;
+						} catch (error) {
+							href = 'data:application/octet-stream;base64,' +
+								gba.encodeBase64(new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength));
+						}
+					} else {
+						href = 'data:application/octet-stream;base64,' +
+							gba.encodeBase64(new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength));
+					}
+					anchor = document.createElement('a');
+					anchor.href = href;
+					let filenameCode = code.replace(/[^a-zA-Z0-9_-]/g, '_') || 'game';
+					let versionSuffix = identity ? '-' + identity.slice(-8) : '';
+					anchor.download = filenameCode + versionSuffix + '.sav';
+					parent = document.body || document.documentElement;
+					if (!parent || typeof anchor.click !== 'function') {
+						throw new Error('浏览器下载功能不可用');
+					}
+					parent.appendChild(anchor);
+					attached = true;
+					anchor.click();
+					parent.removeChild(anchor);
+					attached = false;
+					if (objectUrl && urlApi && urlApi.revokeObjectURL) {
+						let savedUrl = objectUrl;
+						(window.setTimeout || setTimeout)(function () {
+							urlApi.revokeObjectURL(savedUrl);
+						}, 10000);
+						objectUrl = null;
+					}
+					setBatterySaveStatus(anchor.download + ' 已导出。');
+					return true;
+				} catch (error) {
+					if (attached && anchor && parent) {
+						parent.removeChild(anchor);
+					}
+					let urlApi = window.URL || window.webkitURL;
+					if (objectUrl && urlApi && urlApi.revokeObjectURL) {
+						urlApi.revokeObjectURL(objectUrl);
+					}
+					setBatterySaveStatus('无法导出存档：' + (error.message || error));
+					return false;
+				}
+			}
+
+			function removeBatterySave(code, identity) {
+				if (!batterySaveStore || stateSlotBusy) {
+					return false;
+				}
+			let gameLabel = code.replace(/[^\x20-\x7e]/g, '�') || '无产品代码的游戏';
+			if (identity) {
+				gameLabel += '（ROM ' + identity.slice(-8) + '）';
+			} else {
+				gameLabel += '（旧版共享存档）';
+			}
+				if (!window.confirm('永久删除 ' + gameLabel + ' 的本机电池存档？此操作无法撤销。')) {
+					return false;
+				}
+				let currentCart = gba && gba.mmu && gba.mmu.cart;
+			let removingCurrentGame = !!(
+				currentCart &&
+				currentCart.code === code &&
+				(identity
+					? gba.saveRomIdentity === identity
+					: gba.savedataSource === 'legacy')
+			);
+				let execution = removingCurrentGame ? stateSlotExecutionController() : null;
+				let resumeAfter = !!(execution && execution.isRunning());
+				let removed = false;
+				try {
+					if (resumeAfter) {
+						execution.pause();
+					}
+					if (identity) {
+						batterySaveStore.remove(code, identity);
+					} else {
+						batterySaveStore.remove(code);
+					}
+					if (removingCurrentGame && gba.mmu.save) {
+						let save = gba.mmu.save;
+						if (typeof save.replaceData === 'function') {
+							save.replaceData(new ArrayBuffer(save.buffer.byteLength));
+						}
+						new Uint8Array(save.buffer).fill(0xff);
+						if (typeof save.writePending === 'boolean') {
+							save.writePending = false;
+						}
+						if (gba.mmu.flushSave) {
+							gba.mmu.flushSave();
+						}
+						gba.seenSave = false;
+					}
+					setBatterySaveStatus(
+						removingCurrentGame
+							? gameLabel + '的电池存档已删除，当前游戏中的存档数据也已清空。'
+							: gameLabel + '的本机电池存档已删除。'
+					);
+					removed = true;
+				} catch (error) {
+					setBatterySaveStatus('无法删除存档：' + (error.message || error));
+				} finally {
+					if (resumeAfter) {
+						try {
+							execution.resume();
+						} catch (error) {
+							setBatterySaveStatus('存档已处理，但游戏未能继续运行，请手动点击“继续”。');
+						}
+					}
+					refreshBatterySaveList();
+				}
+				return removed;
+			}
+
+			function refreshBatterySaveList() {
+				let list = document.getElementById('battery-save-list');
+				if (!list || !batterySaveStore) {
+					return;
+				}
+				while (list.firstChild) {
+					list.removeChild(list.firstChild);
+				}
+				try {
+					let entries = batterySaveStore.list();
+					if (!entries.length) {
+						setBatterySaveStatus('还没有本机电池存档；游戏产生存档数据后会自动显示在这里。');
+						return;
+					}
+					entries.forEach(function (entry) {
+						let row = document.createElement('li');
+						let description = document.createElement('span');
+						description.className = 'battery-save-description';
+						let displayCode = entry.code.replace(/[^\x20-\x7e]/g, '�') || '无产品代码';
+						description.textContent = displayCode + ' · ' +
+							(entry.identity
+								? 'ROM ' + entry.identity.slice(-8) + ' · '
+								: (entry.legacy ? '旧版共享存档 · ' : '')) +
+							(entry.valid ? formatBatterySaveSize(entry.byteLength) : '存档数据损坏');
+						let actions = document.createElement('span');
+						actions.className = 'battery-save-actions';
+						let exportButton = document.createElement('button');
+						exportButton.type = 'button';
+						exportButton.textContent = '导出';
+						exportButton.disabled = !entry.valid;
+						exportButton.addEventListener('click', function () {
+							downloadBatterySave(entry.code, entry.identity);
+						});
+						let deleteButton = document.createElement('button');
+						deleteButton.type = 'button';
+						deleteButton.textContent = '删除';
+						deleteButton.addEventListener('click', function () {
+							removeBatterySave(entry.code, entry.identity);
+						});
+						actions.appendChild(exportButton);
+						actions.appendChild(deleteButton);
+						row.appendChild(description);
+						row.appendChild(actions);
+						list.appendChild(row);
+					});
+					setBatterySaveStatus('本机保存了 ' + entries.length + ' 份游戏电池存档。');
+				} catch (error) {
+					setBatterySaveStatus('无法读取本机存档：' + (error.message || error));
+				}
+			}
+
 			function togglePause() {
+				if (stateSlotBusy && stateSlotOperation === 'load') {
+					return;
+				}
 				let e = document.getElementById('pause');
 				if (gba.paused) {
 					if (debug && debug.gbaCon) {
@@ -488,15 +1183,126 @@
 				}
 			}
 
-			const fullScreen = () => {
-				let canvas = document.getElementById('screen');
-				let requestFullscreen =
-					canvas.requestFullscreen || canvas.webkitRequestFullscreen;
-				if (requestFullscreen) {
-					requestFullscreen.call(canvas);
+			function reportFullscreenStatus(message) {
+				let status = document.getElementById('fullscreen-status');
+				if (status) {
+					status.textContent = message;
+					status.hidden = !message;
 				}
-			};
+			}
+
+			function fullScreen() {
+				let target = document.getElementById('console');
+				let requestFullscreen =
+					target.requestFullscreen ||
+					target.webkitRequestFullscreen ||
+					target.webkitRequestFullScreen ||
+					target.mozRequestFullScreen ||
+					target.msRequestFullscreen;
+				if (!requestFullscreen) {
+					reportFullscreenStatus('此浏览器不支持全屏显示。');
+					return Promise.resolve(false);
+				}
+
+				fullscreenReturnFocus = document.activeElement;
+				reportFullscreenStatus('');
+				try {
+					return Promise.resolve(
+						requestFullscreen.call(target)
+					).then(
+						function () {
+							let exitButton = document.getElementById('fullscreen-exit');
+							if (exitButton && exitButton.focus) {
+								exitButton.focus();
+							}
+							return true;
+						},
+						function () {
+							fullscreenReturnFocus = null;
+							reportFullscreenStatus(
+								'全屏启动失败，请检查浏览器权限后重试。'
+							);
+							return false;
+						}
+					);
+				} catch (error) {
+					fullscreenReturnFocus = null;
+					reportFullscreenStatus('全屏启动失败，请检查浏览器权限后重试。');
+					return Promise.resolve(false);
+				}
+			}
+
+			function exitFullScreen() {
+				let exitFullscreen =
+					document.exitFullscreen ||
+					document.webkitExitFullscreen ||
+					document.webkitCancelFullScreen ||
+					document.mozCancelFullScreen ||
+					document.msExitFullscreen;
+				if (!exitFullscreen) {
+					reportFullscreenStatus('无法退出全屏，请按 Esc 或使用浏览器返回。');
+					return Promise.resolve(false);
+				}
+
+				reportFullscreenStatus('');
+				try {
+					return Promise.resolve(exitFullscreen.call(document)).then(
+						function () {
+							let returnFocus = fullscreenReturnFocus;
+							fullscreenReturnFocus = null;
+							if (returnFocus && returnFocus.focus) {
+								returnFocus.focus();
+							}
+							return true;
+						},
+						function () {
+							reportFullscreenStatus('无法退出全屏，请按 Esc 或使用浏览器返回。');
+							return false;
+						}
+					);
+				} catch (error) {
+					reportFullscreenStatus('无法退出全屏，请按 Esc 或使用浏览器返回。');
+					return Promise.resolve(false);
+				}
+			}
+
+			function handleFullscreenChange() {
+				let fullscreenElement =
+					document.fullscreenElement ||
+					document.webkitFullscreenElement ||
+					document.webkitCurrentFullScreenElement ||
+					document.mozFullScreenElement ||
+					document.msFullscreenElement ||
+					document.webkitIsFullScreen;
+				if (fullscreenElement || !fullscreenReturnFocus) {
+					return;
+				}
+
+				let returnFocus = fullscreenReturnFocus;
+				fullscreenReturnFocus = null;
+				if (returnFocus.focus) {
+					returnFocus.focus();
+				}
+			}
+
+			function registerFullscreenChangeListeners() {
+				[
+					'fullscreenchange',
+					'webkitfullscreenchange',
+					'mozfullscreenchange',
+					'MSFullscreenChange'
+				].forEach(function (eventName) {
+					document.addEventListener(
+						eventName,
+						handleFullscreenChange,
+						false
+					);
+				});
+			}
+
+			registerFullscreenChangeListeners();
 		</script>
+		<script src="resources/state-slots-ui.js"></script>
 	</head>
 	<body>
 		<div class="app-shell">
@@ -510,8 +1316,10 @@
 
 			<main class="app-layout">
 				<div class="play-column">
-					<section class="console" aria-label="游戏画面">
+					<section id="console" class="console" aria-label="游戏画面">
 						<canvas id="screen" width="480" height="320" aria-label="游戏画面"></canvas>
+						<button id="fullscreen-exit" class="fullscreen-exit" type="button" onclick="exitFullScreen()">退出全屏</button>
+						<p id="fullscreen-status" class="status-message fullscreen-status" role="status" aria-live="polite" hidden></p>
 					</section>
 
 					<section id="controls" class="panel game-panel">
@@ -532,14 +1340,17 @@
 							<span id="bios-status" class="muted-status">使用内置 BIOS</span>
 							<input id="saveloader" type="file" accept=".sav,.srm,.bin" onchange="uploadSavedataPending(this.files[0]);" />
 						</div>
-						<div id="ingame" class="hidden">
-							<div class="game-actions">
-								<button id="pause" class="primary-action" type="button" onclick="togglePause()">暂停</button>
-								<button type="button" onclick="reset()">重新开始</button>
-								<button type="button" onclick="gba.downloadSavedata()">导出存档</button>
-								<button type="button" onclick="screenshot()">截图</button>
-								<button type="button" onclick="fullScreen()">全屏</button>
-								<button id="openDebug" type="button" onclick="enableDebug()">调试器</button>
+					<div id="ingame" class="hidden">
+						<p id="frame-performance-status" class="status-message performance-status" role="status" aria-live="polite" aria-atomic="true">启动游戏后显示近 60 帧的实测速度。</p>
+						<div class="game-actions">
+							<button id="pause" class="primary-action" type="button" onclick="togglePause()">暂停</button>
+							<button id="reset-game" type="button" onclick="reset()">重新开始</button>
+							<button type="button" onclick="gba.downloadSavedata()">导出存档</button>
+							<button id="import-current-savedata-button" type="button" onclick="document.getElementById('saveloader-ingame').click()">导入存档</button>
+							<input id="saveloader-ingame" type="file" accept=".sav,.srm,.bin,application/octet-stream" onchange="uploadSavedataCurrent(this.files[0]);" />
+							<button type="button" onclick="screenshot()">截图</button>
+							<button type="button" onclick="fullScreen()">全屏</button>
+							<button id="openDebug" type="button" onclick="enableDebug()">调试器</button>
 							</div>
 							<div class="play-options">
 								<label id="pixelated" class="option-toggle">
@@ -551,6 +1362,49 @@
 									<input aria-label="音量" type="range" min="0" max="1" value="1" step="any" onchange="setVolume(this.value)" oninput="setVolume(this.value)" />
 								</div>
 							</div>
+							<div id="boktai-controls" class="cartridge-peripheral-controls" hidden>
+								<label for="boktai-light-level">模拟阳光 <output id="boktai-light-output">无光</output></label>
+								<input id="boktai-light-level" type="range" min="0" max="100" step="1" value="0" oninput="setBoktaiLightLevel(this.value, false)" onchange="setBoktaiLightLevel(this.value, true)" />
+								<p>调高后，游戏会检测到更多日照。设置按游戏保存在本机。</p>
+							</div>
+							<details id="state-slot-panel" class="state-slot-panel">
+								<summary>状态存档 · 9 个槽位</summary>
+								<p class="state-slot-help">状态存档记录当前游戏进度；可保存在本机槽位，也可导出当前状态文件备份。</p>
+								<div class="state-slot-controls">
+									<label for="state-slot-number">槽位</label>
+									<select id="state-slot-number" onchange="refreshStateSlotStatus()">
+										<option value="1">1</option><option value="2">2</option><option value="3">3</option>
+										<option value="4">4</option><option value="5">5</option><option value="6">6</option>
+										<option value="7">7</option><option value="8">8</option><option value="9">9</option>
+									</select>
+									<button id="save-state-slot" type="button" onclick="saveStateSlot()">保存状态</button>
+									<button id="load-state-slot" type="button" onclick="loadStateSlot()">载入状态</button>
+									<button id="export-state-slot" type="button" onclick="exportStateSlot()">导出当前状态</button>
+									<button id="import-state-slot" type="button" onclick="document.getElementById('import-state-file').click()">导入文件</button>
+									<button id="delete-state-slot" type="button" onclick="deleteStateSlot()">清空槽位</button>
+									<input id="import-state-file" type="file" accept=".gbsstate,.bin,application/octet-stream" onchange="importStateSlot(this.files[0]); this.value = '';" />
+								</div>
+								<p id="state-slot-status" class="status-message" role="status" aria-live="polite">载入游戏后，可在这里保存和载入状态。</p>
+								<a id="state-slot-download-link" hidden>下载状态文件</a>
+							</details>
+							<details id="battery-save-panel" class="battery-save-panel">
+								<summary>本机电池存档</summary>
+								<p class="state-slot-help">这里管理浏览器保存的游戏存档；状态存档槽位与它们分开。</p>
+				<div class="iodine-save-import-tools">
+					<button type="button" onclick="downloadCurrentIodineSavePackage()">导出当前游戏为 IodineGBA 存档包</button>
+					<button type="button" onclick="document.getElementById('iodine-save-file').click()">导入 IodineGBA 存档包</button>
+									<input id="iodine-save-file" type="file" accept=".export,application/octet-stream" onchange="loadIodineSavePackage(this.files[0]);" />
+									<p id="iodine-save-status" class="status-message" role="status" aria-live="polite">可导入 IodineGBA 导出的 .export 多存档文件。</p>
+									<div id="iodine-save-import" class="iodine-save-import-selection" hidden>
+										<label for="iodine-save-select">选择存档来源</label>
+										<select id="iodine-save-select"></select>
+										<button id="iodine-save-import-button" type="button" onclick="importSelectedIodineSave()">导入到当前游戏</button>
+									</div>
+								</div>
+								<button type="button" onclick="refreshBatterySaveList()">刷新列表</button>
+								<p id="battery-save-status" class="status-message" role="status" aria-live="polite">正在读取本机存档…</p>
+								<ul id="battery-save-list" class="battery-save-list"></ul>
+							</details>
 						</div>
 					</section>
 
@@ -570,6 +1424,7 @@
 							<button id="reset-mappings" type="button" onclick="restoreDefaultMappings()">恢复默认</button>
 						</div>
 						<p class="panel-description">点击按键后，再按下新的键盘或手柄按键</p>
+						<p id="gamepad-connection-status" class="mapping-status gamepad-connection-status" role="status" aria-live="polite">连接手柄并按任意键唤醒，键盘也可使用。</p>
 						<table id="mapping">
 							<thead><tr><th>GBA</th><th>键盘</th><th>手柄</th></tr></thead>
 							<tbody>

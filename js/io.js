@@ -121,7 +121,9 @@ class GameBoyAdvanceIO {
 		this.RCNT = 0x134;
 		this.JOYCNT = 0x140;
 		this.JOY_RECV = 0x150;
+		this.JOY_RECV_HI = 0x152;
 		this.JOY_TRANS = 0x154;
+		this.JOY_TRANS_HI = 0x156;
 		this.JOYSTAT = 0x158;
 
 		// Keypad
@@ -153,6 +155,11 @@ class GameBoyAdvanceIO {
 		this.registers[this.BG3PA >> 1] = this.DEFAULT_BGPA;
 		this.registers[this.BG3PD >> 1] = this.DEFAULT_BGPD;
 		this.registers[this.RCNT >> 1] = this.DEFAULT_RCNT;
+		// An unconnected JoyBus port idles high.
+		this.registers[this.JOY_RECV >> 1] = 0xffff;
+		this.registers[this.JOY_RECV_HI >> 1] = 0xffff;
+		this.registers[this.JOY_TRANS >> 1] = 0xffff;
+		this.registers[this.JOY_TRANS_HI >> 1] = 0xffff;
 	}
 	freeze() {
 		return {
@@ -188,13 +195,6 @@ class GameBoyAdvanceIO {
 				break;
 			case this.IME:
 				value = this.loadU16(offset) & 0xffff;
-				break;
-			case this.JOY_RECV:
-			case this.JOY_TRANS:
-				this.core.STUB(
-					"Unimplemented JOY register read: 0x" + offset.toString(16)
-				);
-				value = 0;
 				break;
 			default:
 				value = this.loadU16(offset) | (this.loadU16(offset | 2) << 16);
@@ -320,7 +320,6 @@ class GameBoyAdvanceIO {
 				return this.sio.readRCNT();
 
 			case this.KEYINPUT:
-				this.keypad.pollGamepads();
 				return this.keypad.currentDown;
 			case this.KEYCNT:
 				return this.registers[offset >> 1] & 0xc3ff;
@@ -408,10 +407,14 @@ class GameBoyAdvanceIO {
 				return 0;
 			case this.JOYCNT:
 			case this.JOYSTAT:
-				this.core.STUB(
-					"Unimplemented JOY register read: 0x" + offset.toString(16)
-				);
-				return 0;
+			case this.JOY_TRANS:
+			case this.JOY_TRANS_HI:
+				return this.registers[offset >> 1];
+			case this.JOY_RECV:
+			case this.JOY_RECV_HI:
+				// Reading either receive half acknowledges the receive flag.
+				this.registers[this.JOYSTAT >> 1] &= ~0x0008;
+				return this.registers[offset >> 1];
 
 			default:
 				this.core.WARN(
@@ -477,9 +480,29 @@ class GameBoyAdvanceIO {
 				if (!value) {
 					this.core.irq.halt();
 				} else {
-					this.core.STUB("Stop");
+					this.core.irq.stop();
 				}
 				return;
+			case this.JOYCNT:
+				var currentJoyControl = this.registers[this.JOYCNT >> 1];
+				this.registers[this.JOYCNT >> 1] =
+					(value & 0x0040) |
+					(currentJoyControl & 0x0007 & ~(value & 0x0007));
+				return;
+			case this.JOYCNT | 1:
+				// The high JOYCNT byte is reserved.
+				return;
+			case this.JOYSTAT:
+			case this.JOYSTAT | 1:
+			case this.JOY_RECV:
+			case this.JOY_RECV | 1:
+			case this.JOY_RECV_HI:
+			case this.JOY_RECV_HI | 1:
+			case this.JOY_TRANS:
+			case this.JOY_TRANS | 1:
+			case this.JOY_TRANS_HI:
+			case this.JOY_TRANS_HI | 1:
+				break;
 			case this.SIOMULTI0:
 			case this.SIOMULTI0 | 1:
 			case this.SIOMULTI1:
@@ -888,8 +911,24 @@ class GameBoyAdvanceIO {
 				this.cpu.irq.keypadControlChanged(previousKeyControl, value);
 				break;
 			case this.JOYCNT:
+				// Bits 0-2 are write-one-to-clear flags; bit 6 enables the
+				// interrupt for a JoyBus device-reset command.
+				value =
+					(value & 0x0040) |
+					(this.registers[offset >> 1] & 0x0007 & ~(value & 0x0007));
+				break;
 			case this.JOYSTAT:
-				this.STUB_REG("JOY", offset);
+				// Bits 1 and 3 are hardware status. Only bits 4-5 are writable.
+				value =
+					(value & 0x0030) |
+					(this.registers[offset >> 1] & 0x000a);
+				break;
+			case this.JOY_TRANS:
+			case this.JOY_TRANS_HI:
+				this.registers[this.JOYSTAT >> 1] |= 0x0002;
+				break;
+			case this.JOY_RECV:
+			case this.JOY_RECV_HI:
 				break;
 
 			// Misc
@@ -965,10 +1004,6 @@ class GameBoyAdvanceIO {
 			// High bits of this write should be ignored
 			case this.IME:
 				this.store16(offset, value & 0xffff);
-				return;
-			case this.JOY_RECV:
-			case this.JOY_TRANS:
-				this.STUB_REG("JOY", offset);
 				return;
 			default:
 				this.store16(offset, value & 0xffff);

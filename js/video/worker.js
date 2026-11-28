@@ -3,9 +3,17 @@ importScripts('software.js');
 var video = new GameBoyAdvanceSoftwareRenderer();
 var proxyBacking = null;
 var currentFrame = 0;
+var pendingFrames = [];
+var profilingEnabled = false;
+var renderStartedAt = null;
 
 self.finishDraw = function(pixelData) {
-	self.postMessage({ type: 'finish', backing: pixelData, frame: currentFrame });
+	var backing = pixelData.data.buffer;
+	var message = { type: 'finish', backing: backing, frame: currentFrame };
+	if (profilingEnabled && renderStartedAt !== null) {
+		message.renderMs = performance.now() - renderStartedAt;
+	}
+	self.postMessage(message, [backing]);
 }
 
 function receiveDirty(dirty) {
@@ -158,7 +166,29 @@ function drawQueuedScanline(scanline) {
 	video.drawScanline(scanline.y, proxyBacking);
 }
 
+function renderFrame(data) {
+	currentFrame = data.frame;
+	renderStartedAt = profilingEnabled ? performance.now() : null;
+	var scanline = 0;
+	for (var i = 0; i < data.scanlines.length; ++i) {
+		for (var y = scanline; y < data.scanlines[i].y; ++y) {
+			video.drawScanline(y, proxyBacking);
+		}
+		scanline = data.scanlines[i].y + 1;
+		drawQueuedScanline(data.scanlines[i]);
+	}
+	for (var y = scanline; y < 160; ++y) {
+		video.drawScanline(y, proxyBacking);
+	}
+	video.finishDraw(self);
+	renderStartedAt = null;
+}
+
 var handlers = {
+	profile: function(data) {
+		profilingEnabled = !!data.enabled;
+	},
+
 	clear: function(data) {
 		video.clear(data);
 	},
@@ -174,20 +204,24 @@ var handlers = {
 		video.setBacking(data.backing);
 	},
 
+	backing: function(data) {
+		proxyBacking = { data: new Uint8ClampedArray(data.backing) };
+		video.attachBacking(proxyBacking);
+		if (pendingFrames.length) {
+			renderFrame(pendingFrames.shift());
+		}
+	},
+
 	finish: function(data) {
-		currentFrame = data.frame;
-		var scanline = 0;
-		for (var i = 0; i < data.scanlines.length; ++i) {
-			for (var y = scanline; y < data.scanlines[i].y; ++y) {
-				video.drawScanline(y, proxyBacking);
-			}
-			scanline = data.scanlines[i].y + 1;
-			drawQueuedScanline(data.scanlines[i]);
+		if (
+			!proxyBacking ||
+			!proxyBacking.data ||
+			!proxyBacking.data.buffer.byteLength
+		) {
+			pendingFrames.push(data);
+			return;
 		}
-		for (var y = scanline; y < 160; ++y) {
-			video.drawScanline(y, proxyBacking);
-		}
-		video.finishDraw(self);
+		renderFrame(data);
 	},
 };
 

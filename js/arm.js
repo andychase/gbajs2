@@ -1435,7 +1435,7 @@ class ARMCoreArm {
 	constructSWI(immediate, condOp) {
 		var cpu = this.cpu;
 		var gprs = cpu.gprs;
-		return function () {
+		var instruction = function () {
 			if (condOp && !condOp()) {
 				cpu.mmu.waitPrefetch32(gprs[cpu.PC]);
 				return;
@@ -1443,6 +1443,8 @@ class ARMCoreArm {
 			cpu.irq.swi32(immediate);
 			cpu.mmu.waitPrefetch32(gprs[cpu.PC]);
 		};
+		instruction.mayStartHLEBIOSCall = true;
+		return instruction;
 	}
 	constructSWP(rd, rn, rm, condOp) {
 		var cpu = this.cpu;

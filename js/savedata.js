@@ -30,7 +30,7 @@ class SRAMSavedata extends MemoryView {
 }
 
 class FlashSavedata extends MemoryView {
-	constructor(size) {
+	constructor(size, isAtmel, mmu) {
 		super(new ArrayBuffer(size), 0);
 		new Uint8Array(this.buffer).fill(0xff);
 
@@ -44,13 +44,18 @@ class FlashSavedata extends MemoryView {
 
 		this.ID_PANASONIC = 0x1b32;
 		this.ID_SANYO = 0x1362;
+		this.ID_ATMEL = 0x3d1f;
+		this.isAtmel = !!isAtmel;
+		this.mmu = mmu || null;
+		this.PROGRAM_CYCLES = 650;
+		this.ERASE_SECTOR_CYCLES = 30000;
 
 		this.bank0 = new DataView(this.buffer, 0, 0x00010000);
 		if (size > 0x00010000) {
 			this.id = this.ID_SANYO;
 			this.bank1 = new DataView(this.buffer, 0x00010000);
 		} else {
-			this.id = this.ID_PANASONIC;
+			this.id = this.isAtmel ? this.ID_ATMEL : this.ID_PANASONIC;
 			this.bank1 = null;
 		}
 		this.bank = this.bank0;
@@ -62,12 +67,20 @@ class FlashSavedata extends MemoryView {
 		this.second = 0;
 		this.command = 0;
 		this.pendingCommand = 0;
+		this.pageWriteBytesRemaining = 0;
+		this.busyUntil = 0;
+		this.busySector = -1;
+		this.busyBank = 0;
+		this.lastObservedCycle = null;
 	}
 	load8(offset) {
 		offset &= 0x0000ffff;
 		if (this.idMode && offset < 2) {
 			return (this.id >> (offset << 3)) & 0xff;
 		} else if (offset < 0x10000) {
+			if (this.isFlashBusy(offset)) {
+				return (this.bank.getUint8(offset) & 0x80) ? 0 : -0x80;
+			}
 			return this.bank.getInt8(offset);
 		} else {
 			return 0;
@@ -136,21 +149,38 @@ class FlashSavedata extends MemoryView {
 						}
 						break;
 					case this.COMMAND_ERASE_SECTOR:
-						if ((offset & 0x0fff) == 0) {
-							for (var i = offset; i < offset + 0x1000; i += 4) {
-								this.bank.setInt32(i, -1);
-							}
-							this.writePending = true;
+						var sectorStart = offset & 0xf000;
+						for (var i = sectorStart; i < sectorStart + 0x1000; i += 4) {
+							this.bank.setInt32(i, -1);
 						}
+						this.writePending = true;
+						this.beginFlashBusy(offset, this.ERASE_SECTOR_CYCLES);
 						break;
 				}
 				this.pendingCommand = 0;
 				this.command = 0;
 				break;
 			case this.COMMAND_WRITE:
-				this.bank.setInt8(offset, value);
-				this.command = 0;
-
+				if (this.isAtmel) {
+					if (!this.pageWriteBytesRemaining) {
+						this.pageWriteBytesRemaining = 0x80;
+						var pageStart = offset & 0xff80;
+						for (var i = pageStart; i < pageStart + 0x80; i += 4) {
+							this.bank.setInt32(i, -1);
+						}
+					}
+					this.bank.setInt8(offset, value);
+					--this.pageWriteBytesRemaining;
+					if (!this.pageWriteBytesRemaining) {
+						this.command = 0;
+					}
+				} else {
+					this.bank.setInt8(offset, value);
+					this.command = 0;
+				}
+				// Keep mGBA's estimated program window, but only sector erases
+				// select a DQ7 polling sector.
+				this.beginFlashBusy(offset, this.PROGRAM_CYCLES, false);
 				this.writePending = true;
 				break;
 			case this.COMMAND_SWITCH_BANK:
@@ -189,6 +219,60 @@ class FlashSavedata extends MemoryView {
 		this.second = 0;
 		this.command = 0;
 		this.pendingCommand = 0;
+		this.pageWriteBytesRemaining = 0;
+		this.clearFlashBusy();
+	}
+	getCurrentCycle() {
+		var cycles = this.mmu && this.mmu.cpu && this.mmu.cpu.cycles;
+		return typeof cycles == "number" && Number.isFinite(cycles)
+			? cycles
+			: null;
+	}
+	clearFlashBusy() {
+		this.busyUntil = 0;
+		this.busySector = -1;
+		this.busyBank = 0;
+		this.lastObservedCycle = null;
+	}
+	beginFlashBusy(offset, duration, updateBusySector) {
+		var cycles = this.getCurrentCycle();
+		if (cycles === null) {
+			this.clearFlashBusy();
+			return;
+		}
+		this.busyUntil = cycles + duration;
+		if (updateBusySector !== false) {
+			this.busySector = (offset & 0xffff) >> 12;
+			this.busyBank = this.bank === this.bank1 ? 1 : 0;
+		}
+		this.lastObservedCycle = cycles;
+	}
+	isFlashBusy(offset) {
+		if (!this.busyUntil) {
+			return false;
+		}
+		var cycles = this.getCurrentCycle();
+		if (cycles === null) {
+			return false;
+		}
+		if (
+			this.lastObservedCycle !== null &&
+			cycles < this.lastObservedCycle
+		) {
+			// The CPU cycle counter moved backwards (for example, a state restore).
+			// Drop the transient timer instead of leaving Flash busy past its deadline.
+			this.clearFlashBusy();
+			return false;
+		}
+		this.lastObservedCycle = cycles;
+		if (cycles >= this.busyUntil) {
+			this.clearFlashBusy();
+			return false;
+		}
+		return (
+			this.busyBank === (this.bank === this.bank1 ? 1 : 0) &&
+			this.busySector === ((offset & 0xffff) >> 12)
+		);
 	}
 }
 

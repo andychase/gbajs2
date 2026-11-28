@@ -1,0 +1,15 @@
+{
+	"name": "gbajs2",
+	"version": "1.0.0",
+	"private": true,
+	"description": "Browser-based Game Boy Advance emulator",
+	"scripts": {
+		"start": "node scripts/serve.js",
+		"test": "node --test test/*.test.cjs",
+		"accuracy": "node scripts/accuracy-matrix.js",
+		"benchmark:renderer": "node scripts/renderer-benchmark.js"
+	},
+	"engines": {
+		"node": ">=18"
+	}
+}

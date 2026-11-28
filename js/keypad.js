@@ -43,7 +43,11 @@ class GameBoyAdvanceKeypad {
 		this.eatInput = false;
 
 		this.gamepads = [];
+		this.onGamepadChange = null;
+		this.lastGamepadSignature = null;
 		this.gamepadMappings = this.getDefaultGamepadMappings();
+		this.gamepadManualMapping = false;
+		this.gamepadManualMappings = {};
 		this.mappingStorageKey = "gbajs2.inputMappings";
 		this.onMappingChange = null;
 		this.remappingKeyId = "";
@@ -242,6 +246,18 @@ class GameBoyAdvanceKeypad {
 				return;
 			}
 			var ids = this.getKeyIds();
+			var hasManualGamepadMappings =
+				stored.gamepadManualMappings &&
+				typeof stored.gamepadManualMappings === "object" &&
+				!Array.isArray(stored.gamepadManualMappings);
+			if (hasManualGamepadMappings) {
+				for (var manualIndex = 0; manualIndex < ids.length; ++manualIndex) {
+					if (stored.gamepadManualMappings[ids[manualIndex]] === true) {
+						this.gamepadManualMappings[ids[manualIndex]] = true;
+					}
+				}
+			}
+			var defaultGamepadMappings = this.getDefaultGamepadMappings();
 			for (var i = 0; i < ids.length; ++i) {
 				var keyId = ids[i];
 				if (
@@ -254,11 +270,25 @@ class GameBoyAdvanceKeypad {
 					stored.gamepad &&
 					this.isValidGamepadMapping(stored.gamepad[keyId])
 				) {
-					this.gamepadMappings[keyId] = this.cloneGamepadMapping(
+					var mapping = this.cloneGamepadMapping(
 						stored.gamepad[keyId]
 					);
+					this.gamepadMappings[keyId] = mapping;
+					// Older records predate per-button custom-layout enablement.
+					// A changed binding is explicit, but defaults remain disabled for
+					// nonstandard layouts until the user maps each control.
+					if (
+						!hasManualGamepadMappings &&
+						JSON.stringify(mapping) !==
+						JSON.stringify(defaultGamepadMappings[keyId])
+					) {
+						this.gamepadManualMappings[keyId] = true;
+					}
 				}
 			}
+			this.gamepadManualMapping = ids.some((keyId) =>
+				this.gamepadManualMappings[keyId] === true
+			);
 		} catch (error) {
 			// Storage can be disabled by the browser; default mappings still work.
 		}
@@ -277,7 +307,9 @@ class GameBoyAdvanceKeypad {
 				this.mappingStorageKey,
 				JSON.stringify({
 					keyboard: keyboard,
-					gamepad: this.gamepadMappings
+					gamepad: this.gamepadMappings,
+					gamepadManualMapping: this.gamepadManualMapping,
+					gamepadManualMappings: this.gamepadManualMappings
 				})
 			);
 		} catch (error) {
@@ -301,6 +333,8 @@ class GameBoyAdvanceKeypad {
 		this.KEYCODE_L = 65;
 		this.KEYCODE_R = 83;
 		this.gamepadMappings = this.getDefaultGamepadMappings();
+		this.gamepadManualMapping = false;
+		this.gamepadManualMappings = {};
 		this.remappingKeyId = "";
 		this.remappingGamepadId = "";
 		this.gamepadCaptureReady = false;
@@ -410,50 +444,107 @@ class GameBoyAdvanceKeypad {
 	gamepadHandler(gamepad) {
 		this.setGamepadDown(~this.getGamepadInput(gamepad) & 0x03ff);
 	}
+	getGamepadAxis(axisIndex) {
+		if (
+			typeof axisIndex !== "number" ||
+			!Number.isInteger(axisIndex) ||
+			axisIndex < 0 ||
+			axisIndex > 3
+		) {
+			return null;
+		}
+		for (var i = 0; i < this.gamepads.length; ++i) {
+			var gamepad = this.gamepads[i];
+			if (
+				!gamepad ||
+				gamepad.connected === false ||
+				(gamepad.mapping && gamepad.mapping !== "standard")
+			) {
+				continue;
+			}
+			var axes = gamepad.axes || [];
+			var axis = axes[axisIndex];
+			if (typeof axis === "number" && isFinite(axis)) {
+				return axis;
+			}
+		}
+		return null;
+	}
 	getGamepadInput(gamepad) {
 		if (!gamepad || gamepad.connected === false) {
 			return 0;
 		}
-		// Button and axis indices are only defined for the standard layout.
-		// An empty mapping is common in older browsers, so retain their legacy
-		// index-based behavior while avoiding guesses for explicit custom maps.
-		if (gamepad.mapping && gamepad.mapping !== "standard") {
-			return 0;
-		}
-
 		var value = 0;
-		if (this.isGamepadMappingPressed(gamepad, this.gamepadMappings.LEFT)) {
+		if (
+			this.isGamepadBindingEnabled(gamepad, "LEFT") &&
+			this.isGamepadMappingPressed(gamepad, this.gamepadMappings.LEFT)
+		) {
 			value |= 1 << this.LEFT;
 		}
-		if (this.isGamepadMappingPressed(gamepad, this.gamepadMappings.UP)) {
+		if (
+			this.isGamepadBindingEnabled(gamepad, "UP") &&
+			this.isGamepadMappingPressed(gamepad, this.gamepadMappings.UP)
+		) {
 			value |= 1 << this.UP;
 		}
-		if (this.isGamepadMappingPressed(gamepad, this.gamepadMappings.RIGHT)) {
+		if (
+			this.isGamepadBindingEnabled(gamepad, "RIGHT") &&
+			this.isGamepadMappingPressed(gamepad, this.gamepadMappings.RIGHT)
+		) {
 			value |= 1 << this.RIGHT;
 		}
-		if (this.isGamepadMappingPressed(gamepad, this.gamepadMappings.DOWN)) {
+		if (
+			this.isGamepadBindingEnabled(gamepad, "DOWN") &&
+			this.isGamepadMappingPressed(gamepad, this.gamepadMappings.DOWN)
+		) {
 			value |= 1 << this.DOWN;
 		}
-		if (this.isGamepadMappingPressed(gamepad, this.gamepadMappings.START)) {
+		if (
+			this.isGamepadBindingEnabled(gamepad, "START") &&
+			this.isGamepadMappingPressed(gamepad, this.gamepadMappings.START)
+		) {
 			value |= 1 << this.START;
 		}
-		if (this.isGamepadMappingPressed(gamepad, this.gamepadMappings.SELECT)) {
+		if (
+			this.isGamepadBindingEnabled(gamepad, "SELECT") &&
+			this.isGamepadMappingPressed(gamepad, this.gamepadMappings.SELECT)
+		) {
 			value |= 1 << this.SELECT;
 		}
-		if (this.isGamepadMappingPressed(gamepad, this.gamepadMappings.A)) {
+		if (
+			this.isGamepadBindingEnabled(gamepad, "A") &&
+			this.isGamepadMappingPressed(gamepad, this.gamepadMappings.A)
+		) {
 			value |= 1 << this.A;
 		}
-		if (this.isGamepadMappingPressed(gamepad, this.gamepadMappings.B)) {
+		if (
+			this.isGamepadBindingEnabled(gamepad, "B") &&
+			this.isGamepadMappingPressed(gamepad, this.gamepadMappings.B)
+		) {
 			value |= 1 << this.B;
 		}
-		if (this.isGamepadMappingPressed(gamepad, this.gamepadMappings.L)) {
+		if (
+			this.isGamepadBindingEnabled(gamepad, "L") &&
+			this.isGamepadMappingPressed(gamepad, this.gamepadMappings.L)
+		) {
 			value |= 1 << this.L;
 		}
-		if (this.isGamepadMappingPressed(gamepad, this.gamepadMappings.R)) {
+		if (
+			this.isGamepadBindingEnabled(gamepad, "R") &&
+			this.isGamepadMappingPressed(gamepad, this.gamepadMappings.R)
+		) {
 			value |= 1 << this.R;
 		}
 
 		return value;
+	}
+	isGamepadBindingEnabled(gamepad, keyId) {
+		return (
+			gamepad.mapping === undefined ||
+			gamepad.mapping === null ||
+			gamepad.mapping === "standard" ||
+			this.gamepadManualMappings[keyId] === true
+		);
 	}
 	isGamepadMappingPressed(gamepad, mapping) {
 		if (!this.isValidGamepadMapping(mapping)) {
@@ -543,7 +634,9 @@ class GameBoyAdvanceKeypad {
 		if (
 			!gamepad ||
 			gamepad.connected === false ||
-			(gamepad.mapping && gamepad.mapping !== "standard")
+			(gamepad.mapping &&
+				gamepad.mapping !== "standard" &&
+				!this.remappingGamepadId)
 		) {
 			return null;
 		}
@@ -665,6 +758,7 @@ class GameBoyAdvanceKeypad {
 			);
 		});
 		this.gamepads.push(gamepad);
+		this.notifyGamepadChange();
 	}
 	gamepadDisconnectHandler(gamepad) {
 		gamepad = gamepad && gamepad.gamepad ? gamepad.gamepad : gamepad;
@@ -680,6 +774,33 @@ class GameBoyAdvanceKeypad {
 			);
 		});
 		this.updateGamepadState();
+		this.notifyGamepadChange();
+	}
+	getGamepadSignature(gamepads) {
+		return (gamepads || [])
+			.filter(function (gamepad) {
+				return gamepad && gamepad.connected !== false;
+			})
+			.map(function (gamepad, index) {
+				var gamepadIndex =
+					typeof gamepad.index === "number" ? gamepad.index : index;
+				return [gamepadIndex, gamepad.id || "", gamepad.mapping || ""].join(":");
+			})
+			.sort()
+			.join("|");
+	}
+	notifyGamepadChange() {
+		var signature = this.getGamepadSignature(this.gamepads);
+		if (signature === this.lastGamepadSignature) {
+			return;
+		}
+		this.lastGamepadSignature = signature;
+		if (typeof this.onGamepadChange === "function") {
+			var count = this.gamepads.filter(function (gamepad) {
+				return gamepad && gamepad.connected !== false;
+			}).length;
+			this.onGamepadChange(count);
+		}
 	}
 	pollGamepads() {
 		var navigatorList = [];
@@ -725,6 +846,7 @@ class GameBoyAdvanceKeypad {
 			this.captureGamepadMapping();
 		}
 		this.updateGamepadState();
+		this.notifyGamepadChange();
 	}
 	setGamepadDown(value) {
 		var previousDown = this.currentDown;
@@ -827,6 +949,8 @@ class GameBoyAdvanceKeypad {
 			index: mapping.index,
 			direction: mapping.direction
 		};
+		this.gamepadManualMapping = true;
+		this.gamepadManualMappings[keyId] = true;
 		if (this.remappingGamepadId === keyId) {
 			this.remappingGamepadId = "";
 		}

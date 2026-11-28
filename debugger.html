@@ -1,11 +1,37 @@
 <html>
 <head>
 <meta http-equiv="Content-Type" content="text/html; charset=UTF-8">
-<title>gbajs2 Debugger</title>
+<title>gbajs2 可视化调试器</title>
 <script src="js/util.js"></script>
 <script src="resources/console.js"></script>
+<script src="scripts/perf-sampler.js"></script>
 <link href="resources/console.css" rel="stylesheet">
 <script>
+var gba = null;
+var master = null;
+var gbaCon = null;
+
+function setConnectionStatus(message) {
+	var status = document.getElementById('connectionStatus');
+	if (status) {
+		status.textContent = message;
+	}
+}
+
+function addBreakpointFromInput() {
+	var input = document.getElementById('breakpointAddress');
+	var status = document.getElementById('breakpointStatus');
+	if (!gbaCon || !input || !status) {
+		return;
+	}
+	if (gbaCon.addBreakpoint(input.value)) {
+		status.textContent = '已添加断点：' + input.value.trim();
+		input.value = '';
+	} else {
+		status.textContent = '地址无效，请输入十六进制地址，例如 08000000。';
+	}
+}
+
 window.onmessage = function(message) {
 	var expectedOrigin = window.location.origin;
 	if (message.source !== window.opener ||
@@ -20,38 +46,60 @@ window.onmessage = function(message) {
 		master.postMessage('connected', expectedOrigin === 'null' ? '*' : expectedOrigin);
 		break;
 	case 'disconnect':
+		if (gba && gbaCon) {
+			gba.doStep = gba.waitFrame;
+		}
+		if (gba) {
+			gba.DEBUG('Emulator disconnected');
+		}
 		master = null;
-		gba.DEBUG('Emulator disconnected');
 		gbaCon = null;
 		gba = null;
+		setConnectionStatus('模拟器已断开连接');
 		window.close();
 		break;
 	}
 };
 
 function setLogLevel(level, enabled) {
+	if (!gba) {
+		return;
+	}
 	gba.logLevel &= ~level;
 	gba.logLevel |= enabled && level;
 };
 
-var gbaCon;
 function initialize(gba) {
 	window.gba = gba;
+	window.master = master;
 	gba.logLevel = gba.LOG_ERROR | gba.LOG_WARN | gba.LOG_DEBUG;
 	gbaCon = new Console(gba);
+	setConnectionStatus('已连接 · ' + (gba.rom && gba.rom.title ? gba.rom.title : 'GBA 游戏'));
 	gba.DEBUG('Debugger initialized');
 }
 
 function savestate() {
+	if (!gba || !gbaCon || !master) {
+		return;
+	}
 	gbaCon.pause();
 	var state = gba.freeze();
 	Serializer.serializePNG(Serializer.serialize(state), master.document.getElementById('screen'), function(url) {
 		var img = document.getElementById('saveState');
 		img.setAttribute('src', url);
+		var download = document.getElementById('downloadState');
+		download.href = url;
+		download.hidden = false;
 	});
 };
 
 function loadSavestate(state) {
+	if (!state || !gba || !gbaCon) {
+		return;
+	}
+	// Deserializing is asynchronous; stop the emulator before reading so it
+	// cannot mutate CPU or memory state while the snapshot is being restored.
+	gbaCon.pause();
 	try {
 		Serializer.deserializePNG(state, function (result, error) {
 			if (error || !result) {
@@ -70,63 +118,196 @@ function loadSavestate(state) {
 	}
 }
 
+function setPerformanceSampleStatus(message) {
+	var status = document.getElementById('performanceSampleStatus');
+	if (status) {
+		status.textContent = message;
+	}
+}
+
+function startPerformanceSample() {
+	var startButton = document.getElementById('startPerformanceSample');
+	var stopButton = document.getElementById('stopPerformanceSample');
+	var report = document.getElementById('performanceReport');
+	if (!window.gbaPerf || !gba) {
+		setPerformanceSampleStatus('请先从模拟器主界面载入游戏并连接调试器。');
+		return;
+	}
+	try {
+		var result = window.gbaPerf.start();
+		if (report) {
+			report.textContent = '';
+		}
+		if (startButton) {
+			startButton.disabled = true;
+		}
+		if (stopButton) {
+			stopButton.disabled = false;
+		}
+		setPerformanceSampleStatus(
+			'正在采样（' + (result.renderPath === 'worker' ? '渲染工作线程' : '软件渲染') + '）。'
+		);
+	} catch (error) {
+		setPerformanceSampleStatus('无法开始采样：' + (error.message || error));
+	}
+}
+
+function stopPerformanceSample() {
+	var startButton = document.getElementById('startPerformanceSample');
+	var stopButton = document.getElementById('stopPerformanceSample');
+	var reportElement = document.getElementById('performanceReport');
+	var download = document.getElementById('downloadPerformanceReport');
+	if (!window.gbaPerf || !window.gbaPerf.isRunning()) {
+		setPerformanceSampleStatus('当前没有进行中的采样。');
+		return;
+	}
+	try {
+		var result = window.gbaPerf.stop();
+		var summary = {
+			renderPath: result.renderPath,
+			elapsedMs: result.elapsedMs,
+			measuredAdvanceFps: result.measuredAdvanceFps,
+			advanceCalls: result.advanceCalls,
+			framesPosted: result.framesPosted,
+			framesReceived: result.framesReceived,
+			skippedFrames: result.skippedFrames,
+			maxRenderDelay: result.maxRenderDelay,
+			workerFramesStillPending: result.workerFramesStillPending,
+			transferredBytesPerFrame: result.transferredBytesPerFrame,
+			samples: result.samples
+		};
+		if (reportElement) {
+			reportElement.textContent = JSON.stringify(summary, null, 2);
+		}
+		if (download) {
+			var urlApi = window.URL || window.webkitURL;
+			if (download.dataset.objectUrl && urlApi && urlApi.revokeObjectURL) {
+				urlApi.revokeObjectURL(download.dataset.objectUrl);
+				delete download.dataset.objectUrl;
+			}
+			if (urlApi && typeof urlApi.createObjectURL === 'function') {
+				var blob = new Blob([JSON.stringify(result, null, 2)], {
+					type: 'application/json'
+				});
+				var objectUrl = urlApi.createObjectURL(blob);
+				download.href = objectUrl;
+				download.dataset.objectUrl = objectUrl;
+				var code = gba.rom && gba.rom.code ? gba.rom.code : 'game';
+				download.download = code + '-performance.json';
+				download.hidden = false;
+			}
+		}
+		if (startButton) {
+			startButton.disabled = false;
+		}
+		if (stopButton) {
+			stopButton.disabled = true;
+		}
+		setPerformanceSampleStatus(
+			result.finalRenderPathChanged
+				? '采样完成；期间渲染器发生了切换，结果仅供诊断。'
+				: '采样完成。可比较不同场景的帧耗时和渲染时间。'
+		);
+	} catch (error) {
+		setPerformanceSampleStatus('无法结束采样：' + (error.message || error));
+	}
+}
+
 window.onload = function() {
 	if (window.opener) {
 		var targetOrigin = window.location.origin === 'null' ? '*' : window.location.origin;
 		window.opener.postMessage('connect', targetOrigin);
+	} else {
+		setConnectionStatus('请从模拟器主界面加载游戏后打开调试器');
 	}
 }
 
 window.onunload = function() {
-	gba.doStep = gba.waitFrame;
-	if (window.master) {
-		var targetOrigin = window.location.origin === 'null' ? '*' : window.location.origin;
-		window.master.postMessage('disconnect', targetOrigin);
+	if (window.gbaPerf && window.gbaPerf.isRunning()) {
+		try {
+			window.gbaPerf.stop();
+		} catch (error) {
+			// Cleanup must not prevent the debugger window from closing.
+		}
 	}
+	var reportLink = document.getElementById('downloadPerformanceReport');
+	var urlApi = window.URL || window.webkitURL;
+	if (reportLink && reportLink.dataset.objectUrl && urlApi && urlApi.revokeObjectURL) {
+		urlApi.revokeObjectURL(reportLink.dataset.objectUrl);
+		delete reportLink.dataset.objectUrl;
+	}
+	if (gba) {
+		gba.doStep = gba.waitFrame;
+	}
+	if (master && master.postMessage) {
+		var targetOrigin = window.location.origin === 'null' ? '*' : window.location.origin;
+		master.postMessage('disconnect', targetOrigin);
+	}
+	master = null;
 }
 </script>
 
 </head>
 <body><section id="top">
-	<section id="consoleContainer">
+	<header id="debuggerHeader">
+		<div><h1>可视化调试器</h1><p>查看图形、寄存器、内存和运行日志</p></div>
+		<p id="connectionStatus" role="status" aria-live="polite">正在连接模拟器…</p>
+	</header>
+	<section id="consoleContainer" class="panel">
+		<h2>运行日志</h2>
 		<div id="consoleControls">
-			<label><input type="checkbox" checked onclick="setLogLevel(gba.LOG_ERROR, this.checked)">ERROR</label>
-			<label><input type="checkbox" checked onclick="setLogLevel(gba.LOG_WARN, this.checked)">WARN</label>
-			<label><input type="checkbox" onclick="setLogLevel(gba.LOG_STUB, this.checked)">STUB</label>
-			<label><input type="checkbox" onclick="setLogLevel(gba.LOG_INFO, this.checked)">INFO</label>
-			<label><input type="checkbox" checked onclick="setLogLevel(gba.LOG_DEBUG, this.checked)">DEBUG</label>
+			<label><input type="checkbox" checked onclick="setLogLevel(gba.LOG_ERROR, this.checked)">错误</label>
+			<label><input type="checkbox" checked onclick="setLogLevel(gba.LOG_WARN, this.checked)">警告</label>
+			<label><input type="checkbox" onclick="setLogLevel(gba.LOG_STUB, this.checked)">未实现项</label>
+			<label><input type="checkbox" onclick="setLogLevel(gba.LOG_INFO, this.checked)">信息</label>
+			<label><input type="checkbox" checked onclick="setLogLevel(gba.LOG_DEBUG, this.checked)">调试</label>
 		</div>
 		<ul id="console"></ul>
 		<img id="saveState">
 	</section>
 	<section id="main">
-		<section id="display">
-			<select id="debugViewSelector" onchange="gbaCon.setView(gbaCon[this.options[this.selectedIndex].value])">
-				<option>None</option>
-				<option value="paletteView">Palette</option>
-				<option value="tileView">Tile</option>
+		<section id="display" class="panel">
+			<h2>图形查看</h2>
+			<select id="debugViewSelector" aria-label="选择图形查看内容" onchange="gbaCon.setView(gbaCon[this.options[this.selectedIndex].value])">
+				<option value="">选择查看内容</option>
+				<option value="paletteView">调色板</option>
+				<option value="tileView">图块</option>
 			</select>
 			<div id="debugViewer"></div>
 		</section>
-		<section id="controls">
-			<button onclick="gbaCon.step()">Step</button>
-			<button onclick="gbaCon.runVisible()">Run slowly</button>
-			<button onclick="gbaCon.runFrame()">Next frame</button>
-			<button onclick="gbaCon.run()">Run quickly</button>
-			<button onclick="gbaCon.pause()">Pause</button>
+		<section id="controls" class="panel">
+			<h2>运行控制</h2>
+			<button onclick="gbaCon.step()">单步</button>
+			<button onclick="gbaCon.runVisible()">慢速运行</button>
+			<button onclick="gbaCon.runFrame()">运行一帧</button>
+			<button class="primary" onclick="gbaCon.run()">连续运行</button>
+			<button onclick="gbaCon.pause()">暂停</button>
 		</section>
-		<section id="saving">
-			<button onclick="document.getElementById('uploadSave').click()">Load savedata</button>
-			<input type="file" id="uploadSave" onchange="gba.loadSavedataFromFile(this.files[0]); this.value = '';" style="display: none">
-			<button onclick="gba.downloadSavedata()">Download savedata</button>
-			<button onclick="gba.storeSavedata()">Store savedata</button>
-			<button onclick="savestate()">Freeze</button>
-			<input type="file" id="uploadSavestate" onchange="loadSavestate(this.files[0])" style="display: none">
-			<button onclick="document.getElementById('uploadSavestate').click()">Defrost</button>
+		<section id="performanceSampling" class="panel">
+			<h2>性能采样</h2>
+			<p>选定同一游戏场景后采样 30–60 秒，可分别检查模拟器帧耗时与渲染器耗时。</p>
+			<div class="performance-actions">
+				<button id="startPerformanceSample" type="button" onclick="startPerformanceSample()">开始采样</button>
+				<button id="stopPerformanceSample" type="button" onclick="stopPerformanceSample()" disabled>停止并查看</button>
+			</div>
+			<p id="performanceSampleStatus" role="status" aria-live="polite">尚未开始采样。</p>
+			<pre id="performanceReport" aria-label="性能采样摘要"></pre>
+			<a id="downloadPerformanceReport" hidden>下载完整 JSON 报告</a>
 		</section>
-		<section id="registers">
+		<section id="saving" class="panel">
+			<h2>存档与状态</h2>
+			<button onclick="document.getElementById('uploadSave').click()">导入电池存档</button>
+			<input type="file" id="uploadSave" accept=".sav,.srm,.bin" onchange="if (this.files[0]) gba.loadSavedataFromFile(this.files[0]); this.value = '';" hidden>
+			<button onclick="gba.downloadSavedata()">导出电池存档</button>
+			<button onclick="gba.storeSavedata()">保存到浏览器</button>
+			<button onclick="savestate()">生成状态快照</button>
+			<input type="file" id="uploadSavestate" accept="image/png" onchange="if (this.files[0]) loadSavestate(this.files[0]); this.value = '';" hidden>
+			<button onclick="document.getElementById('uploadSavestate').click()">载入状态快照</button>
+			<a id="downloadState" download="gbajs2-state.png" hidden>下载状态快照</a>
+		</section>
+		<section id="registers" class="panel">
 			<div>
-				<h3>GPRs</h3>
+				<h2>通用寄存器</h2>
 				<ol id="gprs">
 					<li id="r0">0x00000000</li>
 					<li id="r1">0x00000000</li>
@@ -147,50 +328,53 @@ window.onunload = function() {
 				</ol>
 			</div>
 			<div>
-				<h3>Status bits</h3>
+				<h2>处理器状态</h2>
 				<ol id="psr">
-					<li id="cpsrN">N</li>
-					<li id="cpsrZ">Z</li>
-					<li id="cpsrC">C</li>
-					<li id="cpsrV">V</li>
-					<li id="cpsrI">I</li>
-					<li id="cpsrT">T</li>
-					<li>Mode: <span id="mode">SYSTEM</span></li>
+					<li id="cpsrN" title="负数标志">N</li>
+					<li id="cpsrZ" title="零标志">Z</li>
+					<li id="cpsrC" title="进位标志">C</li>
+					<li id="cpsrV" title="溢出标志">V</li>
+					<li id="cpsrI" title="中断屏蔽">I</li>
+					<li id="cpsrT" title="Thumb 指令状态">T</li>
+					<li>模式：<span id="mode">SYSTEM</span></li>
 				</ol>
 			</div>
 		</section>
-		<section id="breakpoints">
-			<div id="breakpointControls">
-				Add breakpoint:
-				<input type="text" onchange="gbaCon.addBreakpoint(parseInt(this.value, 16))">
-			</div>
+		<section id="breakpoints" class="panel">
+			<h2>断点</h2>
+			<form id="breakpointControls" onsubmit="addBreakpointFromInput(); return false;">
+				<label for="breakpointAddress">添加地址</label>
+				<input id="breakpointAddress" type="text" inputmode="text" placeholder="例如 08000000" autocomplete="off">
+				<button type="submit">添加</button>
+			</form>
+			<p id="breakpointStatus" role="status">在此输入十六进制断点地址。</p>
 			<ul id="breakpointView">
 			</ul>
 		</section>
 	</section>
-	<section id="memory">
+	<section id="memory" class="panel">
 		<div id="memoryControls">
-			<h3>Jump to:</h3>
+			<h2>内存查看</h2>
 			<ul>
 				<li>
-					Region:
-					<select onchange="gbaCon.memory.scrollTo(this.options[this.selectedIndex].value * 0x01000000)">
-						<option value="0">0x00000000: BIOS</option>
-						<option value="2">0x02000000: On-Board RAM</option>
-						<option value="3">0x03000000: In-Chip RAM</option>
-						<option value="4">0x04000000: I/O</option>
-						<option value="5">0x05000000: Palette</option>
-						<option value="6">0x06000000: VRAM</option>
-						<option value="7">0x07000000: OAM</option>
-						<option value="8">0x08000000: Gamepak WS 0</option>
-						<option value="10">0x0A000000: Gamepak WS 1</option>
-						<option value="12">0x0C000000: Gamepak WS 2</option>
-						<option value="14">0x0E000000: Gamepak SRAM</option>
+					<label for="memoryRegion">区域</label>
+					<select id="memoryRegion" onchange="gbaCon.memory.scrollTo(this.options[this.selectedIndex].value * 0x01000000)">
+						<option value="0">BIOS（00000000）</option>
+						<option value="2">外部工作 RAM（02000000）</option>
+						<option value="3">内部工作 RAM（03000000）</option>
+						<option value="4">I/O 寄存器（04000000）</option>
+						<option value="5">调色板 RAM（05000000）</option>
+						<option value="6">显存 VRAM（06000000）</option>
+						<option value="7">对象属性 OAM（07000000）</option>
+						<option value="8">游戏卡窗口 0（08000000）</option>
+						<option value="10">游戏卡窗口 1（0A000000）</option>
+						<option value="12">游戏卡窗口 2（0C000000）</option>
+						<option value="14">游戏卡 SRAM（0E000000）</option>
 					</select>
 				</li>
 				<li>
-					Address:
-					<input type="text" onchange="gbaCon.memory.scrollTo(parseInt(this.value, 16))">
+					<label for="memoryAddress">地址</label>
+					<input id="memoryAddress" type="text" inputmode="text" placeholder="例如 02000000" onchange="if (/^(0x)?[0-9a-f]+$/i.test(this.value.trim())) gbaCon.memory.scrollTo(parseInt(this.value, 16))">
 				</li>
 			</ul>
 		</div>

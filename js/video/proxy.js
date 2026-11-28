@@ -119,6 +119,7 @@ class GameBoyAdvanceRenderProxy {
 		this.delay = 0;
 		this.skipFrame = false;
 		this.workerFailed = false;
+		this.profilingEnabled = false;
 
 		this.dirty = null;
 		var self = this;
@@ -127,9 +128,33 @@ class GameBoyAdvanceRenderProxy {
 				if (self.workerFailed) {
 					return;
 				}
-				self.backing = data.backing;
-				self.caller.finishDraw(self.backing);
-				self.delay = Math.max(0, self.delay - 1);
+				var frameBuffer = data.backing instanceof ArrayBuffer
+					? data.backing
+					: null;
+				if (frameBuffer) {
+					self.backing = new ImageData(
+						new Uint8ClampedArray(frameBuffer),
+						self.caller.HORIZONTAL_PIXELS,
+						self.caller.VERTICAL_PIXELS
+					);
+				} else {
+					self.backing = data.backing;
+				}
+				try {
+					self.caller.finishDraw(self.backing);
+				} finally {
+					if (frameBuffer && !self.workerFailed) {
+						// putImageData has copied the pixels into the canvas; return the
+						// same buffer so the worker can render the next frame without
+						// structured-cloning a fresh 240x160 ImageData every frame.
+						self.backing = null;
+						self.worker.postMessage(
+							{ type: 'backing', backing: frameBuffer },
+							[frameBuffer]
+						);
+					}
+					self.delay = Math.max(0, self.delay - 1);
+				}
 			}
 		};
 		this.worker.onmessage = function (message) {
@@ -141,6 +166,15 @@ class GameBoyAdvanceRenderProxy {
 		this.worker.onmessageerror = function (error) {
 			self.failWorker(error);
 		};
+	}
+	setProfilingEnabled(enabled) {
+		this.profilingEnabled = !!enabled;
+		if (this.worker && !this.workerFailed) {
+			this.worker.postMessage({
+				type: "profile",
+				enabled: this.profilingEnabled
+			});
+		}
 	}
 	failWorker(error) {
 		this.workerFailed = true;

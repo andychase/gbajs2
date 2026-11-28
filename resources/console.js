@@ -4,8 +4,11 @@ function Console(gba) {
 	this.ul = document.getElementById('console');
 	this.gprs = document.getElementById('gprs');
 	this.memory = new Memory(gba.mmu);
-	this.breakpoints = [];
+	this.breakpoints = Object.create(null);
 	this.logQueue = [];
+	this.runGeneration = 0;
+	this.skipBreakpointAddress = null;
+	this.nextGamepadPollAt = 0;
 
 	this.activeView = null;
 	this.paletteView = new PaletteViewer(gba.video.renderPath.palette);
@@ -141,8 +144,34 @@ Console.prototype.setView = function(view) {
 	this.activeView = view;
 }
 
-Console.prototype.step = function() {
+Console.prototype.pollGamepadInput = function(force) {
+	var keypad = this.gba && this.gba.keypad;
+	if (!keypad || typeof keypad.pollGamepads != 'function') {
+		return false;
+	}
+	var now = typeof window != 'undefined' && window.performance &&
+		typeof window.performance.now == 'function'
+		? window.performance.now()
+		: Date.now();
+	if (!force && now < this.nextGamepadPollAt) {
+		return false;
+	}
+	this.nextGamepadPollAt = now + 16;
+	keypad.pollGamepads();
+	return true;
+}
+
+Console.prototype.step = function(pollGamepadInput, keepRunning) {
+	if (this.stillRunning && !keepRunning) {
+		this.pause();
+	}
 	try {
+		if (pollGamepadInput !== false) {
+			this.pollGamepadInput(true);
+		}
+		// A deliberate single step should advance past the breakpoint that
+		// stopped execution, instead of making the next run stop at it again.
+		this.skipBreakpointAddress = null;
 		this.cpu.step();
 		this.update();
 	} catch (exception) {
@@ -157,22 +186,28 @@ Console.prototype.runVisible = function() {
 	}
 
 	this.stillRunning = true;
+	var generation = ++this.runGeneration;
 	var self = this;
-	run = function() {
-		if (self.stillRunning) {
+	var run = function() {
+		if (!self.stillRunning || self.runGeneration !== generation) {
+				return;
+			}
 			try {
-				self.step();
-				if (self.breakpoints.length && self.breakpoints[self.cpu.gprs[self.cpu.PC]]) {
+				if (self.shouldStopAtBreakpoint()) {
 					self.breakpointHit();
 					return;
 				}
-				self.flushLog();
-				setTimeout(run, 0);
-			} catch (exception) {
-				self.log(this.gba.LOG_DEBUG, exception);
-				self.pause();
-				throw exception;
+				self.pollGamepadInput(false);
+				self.step(false, true);
+			if (!self.stillRunning || self.runGeneration !== generation) {
+				return;
 			}
+			self.flushLog();
+			setTimeout(run, 0);
+		} catch (exception) {
+			self.log(self.gba.LOG_DEBUG, exception);
+			self.pause();
+			throw exception;
 		}
 	}
 	setTimeout(run, 0);
@@ -184,12 +219,11 @@ Console.prototype.run = function() {
 	}
 
 	this.stillRunning = true;
+	++this.runGeneration;
 	var regs = document.getElementById('registers');
 	var mem = document.getElementById('memory');
-	var start = Date.now();
 	regs.setAttribute('class', 'disabled');
 	mem.setAttribute('class', 'disabled');
-	var self = this;
 	this.gba.runStable();
 }
 
@@ -199,21 +233,35 @@ Console.prototype.runFrame = function() {
 	}
 
 	this.stillRunning = true;
+	var generation = ++this.runGeneration;
 	var regs = document.getElementById('registers');
 	var mem = document.getElementById('memory');
-	var start = Date.now();
 	regs.setAttribute('class', 'disabled');
 	mem.setAttribute('class', 'disabled');
 	var self = this;
-	run = function() {
-		self.gba.step();
-		self.pause();
+	var run = function() {
+		if (!self.stillRunning || self.runGeneration !== generation) {
+			return;
+		}
+		try {
+			self.pollGamepadInput(true);
+			self.gba.step();
+			if (!self.stillRunning || self.runGeneration !== generation) {
+				return;
+			}
+			self.pause();
+		} catch (exception) {
+			self.log(self.gba.LOG_DEBUG, exception);
+			self.pause();
+			throw exception;
+		}
 	}
 	setTimeout(run, 0);
 }
 
 Console.prototype.pause = function() {
 	this.stillRunning = false;
+	++this.runGeneration;
 	this.gba.pause();
 	var regs = document.getElementById('registers');
 	var mem = document.getElementById('memory');
@@ -229,10 +277,23 @@ Console.prototype.breakpointHit = function() {
 }
 
 Console.prototype.addBreakpoint = function(addr) {
+	if (typeof addr == 'string') {
+		addr = addr.trim().replace(/^0x/i, '');
+		if (!/^[0-9a-f]+$/i.test(addr)) {
+			return false;
+		}
+		addr = parseInt(addr, 16);
+	}
+	if (!Number.isInteger(addr) || addr < 0 || addr > 0xFFFFFFFF) {
+		return false;
+	}
+	addr = addr >>> 0;
 	this.breakpoints[addr] = true;
-	var bpLi = document.getElementById('bp' + addr);
+	var bpId = 'bp' + addr;
+	var bpLi = document.getElementById(bpId);
 	if (!bpLi) {
 		bpLi = document.createElement('li');
+		bpLi.id = bpId;
 		bpLi.address = addr;
 		var cb = document.createElement('input');
 		cb.setAttribute('type', 'checkbox');
@@ -245,14 +306,40 @@ Console.prototype.addBreakpoint = function(addr) {
 		bpLi.appendChild(document.createTextNode(hex(addr)));
 		document.getElementById('breakpointView').appendChild(bpLi);
 	}
+	return true;
 }
 
 Console.prototype.testBreakpoints = function() {
-	if (this.breakpoints.length && this.breakpoints[this.cpu.gprs[this.cpu.PC]]) {
+	var address = this.cpu.gprs[this.cpu.PC] >>> 0;
+	if (this.skipBreakpointAddress === address) {
+		// Keep the one-shot resume marker until the frame gate actually allows
+		// an instruction to execute. A vblank at this exact address must not
+		// immediately hit the same breakpoint again on the following frame.
+		if (!this.gba.waitFrame()) {
+			return false;
+		}
+		this.skipBreakpointAddress = null;
+		return true;
+	}
+	if (this.breakpoints[address]) {
+		this.skipBreakpointAddress = address;
 		this.breakpointHit();
 		return false;
 	}
 	return this.gba.waitFrame();
+};
+
+Console.prototype.shouldStopAtBreakpoint = function() {
+	var address = this.cpu.gprs[this.cpu.PC] >>> 0;
+	if (this.skipBreakpointAddress === address) {
+		return false;
+	}
+	if (this.breakpoints[address]) {
+		// Let the next explicit run continue through this instruction once.
+		this.skipBreakpointAddress = address;
+		return true;
+	}
+	return false;
 };
 
 Memory = function(mmu) {
@@ -282,7 +369,7 @@ Memory.prototype.scroll = function(e) {
 		}
 		var victim = this.ul.lastChild;
 		this.ul.removeChild(victim);
-		victim.offset = this.ul.firstChild.offset - 16;
+		victim.offset = (this.ul.firstChild.offset - 16) >>> 0;
 		this.refresh(victim);
 		this.ul.insertBefore(victim, this.ul.firstChild);
 		this.ul.parentElement.scrollTop += this.rowHeight;
@@ -290,7 +377,7 @@ Memory.prototype.scroll = function(e) {
 	while (this.ul.parentElement.scrollTop - this.scrollTop > this.rowHeight * 2) {
 		var victim = this.ul.firstChild;
 		this.ul.removeChild(victim);
-		victim.offset = this.ul.lastChild.offset + 16;
+		victim.offset = (this.ul.lastChild.offset + 16) >>> 0;
 		this.refresh(victim);
 		this.ul.appendChild(victim);
 		this.ul.parentElement.scrollTop -= this.rowHeight;
@@ -304,12 +391,12 @@ Memory.prototype.scroll = function(e) {
 Memory.prototype.resize = function() {
 	this.numberRows = this.ul.parentNode.offsetHeight / this.rowHeight + 2;
 	if (this.numberRows > this.ul.children.length) {
-		var offset = this.ul.lastChild.offset + 16;
+		var offset = (this.ul.lastChild.offset + 16) >>> 0;
 		for (var i = 0; i < this.numberRows - this.ul.children.length; ++i) {
 			var row = this.createRow(offset);
 			this.refresh(row);
 			this.ul.appendChild(row);
-			offset += 16;
+			offset = (offset + 16) >>> 0;
 		}
 	} else {
 		for (var i = 0; i < this.ul.children.length - this.numberRows; ++i) {
@@ -380,22 +467,31 @@ Memory.prototype.createRow = function(startOffset) {
 }
 
 Memory.prototype.scrollTo = function(offset) {
-	offset &= 0xFFFFFFF0;
+	if (
+		typeof offset !== 'number' ||
+		!Number.isSafeInteger(offset) ||
+		offset < 0 ||
+		offset > 0xFFFFFFFF
+	) {
+		return false;
+	}
+	offset = Math.floor(offset / 16) * 16;
 	if (offset) {
 		for (var i = 0; i < this.ul.children.length; ++i) {
 			var child = this.ul.children[i];
-			child.offset = offset + (i - 1) * 16;
+			child.offset = (offset + (i - 1) * 16) >>> 0;
 			this.refresh(child);
 		}
 		this.ul.parentElement.scrollTop = this.scrollTop + this.rowHeight;
 	} else {
 		for (var i = 0; i < this.ul.children.length; ++i) {
 			var child = this.ul.children[i];
-			child.offset = offset + i * 16;
+			child.offset = (offset + i * 16) >>> 0;
 			this.refresh(child);
 		}
 		this.ul.parentElement.scrollTop = this.scrollTop;
 	}
+	return true;
 }
 
 function PaletteViewer(palette) {

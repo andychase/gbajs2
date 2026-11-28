@@ -6,6 +6,103 @@ const vm = require("node:vm");
 
 const root = path.resolve(__dirname, "..");
 const context = vm.createContext({ console, Blob });
+const indexHtmlSource = fs.readFileSync(path.join(root, "index.html"), "utf8");
+const fullscreenStatusFunctionMatch = indexHtmlSource.match(
+	/\t\t\tfunction reportFullscreenStatus\(message\) \{[\s\S]*?\n\t\t\t\}/
+);
+const fullscreenFunctionMatch = indexHtmlSource.match(
+	/\t\t\tfunction fullScreen\(\) \{[\s\S]*?\n\t\t\t\}/
+);
+const exitFullscreenFunctionMatch = indexHtmlSource.match(
+	/\t\t\tfunction exitFullScreen\(\) \{[\s\S]*?\n\t\t\t\}/
+);
+const fullscreenChangeFunctionMatch = indexHtmlSource.match(
+	/\t\t\tfunction handleFullscreenChange\(\) \{[\s\S]*?\n\t\t\t\}/
+);
+const fullscreenListenerFunctionMatch = indexHtmlSource.match(
+	/\t\t\tfunction registerFullscreenChangeListeners\(\) \{[\s\S]*?\n\t\t\t\}/
+);
+if (
+	!fullscreenStatusFunctionMatch ||
+	!fullscreenFunctionMatch ||
+	!exitFullscreenFunctionMatch ||
+	!fullscreenChangeFunctionMatch ||
+	!fullscreenListenerFunctionMatch
+) {
+	throw new Error("A fullscreen handler is missing from index.html");
+}
+const fullscreenCssSource = fs.readFileSync(
+	path.join(root, "resources/main.css"),
+	"utf8"
+);
+
+function makeFullscreenHarness(target, exitMethods = {}) {
+	const status = { textContent: "", hidden: true };
+	const screen = { width: 480, height: 320 };
+	const listeners = Object.create(null);
+	let document;
+	const originalFocus = {
+		focused: false,
+		focus() {
+			this.focused = true;
+			document.activeElement = this;
+		}
+	};
+	const exitButton = {
+		focused: false,
+		focus() {
+			this.focused = true;
+			document.activeElement = this;
+		}
+	};
+	document = {
+		activeElement: originalFocus,
+		getElementById(id) {
+			if (id === "console") {
+				return target;
+			}
+			if (id === "screen") {
+				return screen;
+			}
+			if (id === "fullscreen-status") {
+				return status;
+			}
+			if (id === "fullscreen-exit") {
+				return exitButton;
+			}
+			return null;
+		},
+		addEventListener(name, callback) {
+			listeners[name] = callback;
+		}
+	};
+	Object.assign(document, exitMethods);
+	const handlers = vm.runInNewContext(
+		"let fullscreenReturnFocus = null;\n" +
+			`${fullscreenStatusFunctionMatch[0]}\n` +
+			`${fullscreenFunctionMatch[0]}\n` +
+			`${exitFullscreenFunctionMatch[0]}\n` +
+			`${fullscreenChangeFunctionMatch[0]}\n` +
+			`${fullscreenListenerFunctionMatch[0]}\n` +
+			"registerFullscreenChangeListeners();\n" +
+			"({ fullScreen, exitFullScreen, handleFullscreenChange })",
+		{ document }
+	);
+	return {
+		...handlers,
+		document,
+		exitButton,
+		listeners,
+		originalFocus,
+		screen,
+		status,
+		target,
+		dispatchFullscreenChange(eventName) {
+			listeners[eventName]();
+		}
+	};
+}
+
 const mmuSource = fs.readFileSync(path.join(root, "js/mmu.js"), "utf8");
 const videoSource = fs.readFileSync(
 	path.join(root, "js/video/software.js"),
@@ -96,7 +193,12 @@ vm.runInContext(
 vm.runInContext(
 	`${gpioSource}\n` +
 		"globalThis.GPIOTest = GameBoyAdvanceGPIO;\n" +
-		"globalThis.RTCTest = GameBoyAdvanceRTC;",
+		"globalThis.RTCTest = GameBoyAdvanceRTC;\n" +
+		"globalThis.WarioGPIOTest = GameBoyAdvanceWarioWareGPIO;\n" +
+		"globalThis.RumbleGPIOTest = GameBoyAdvanceCartridgeRumble;\n" +
+		"globalThis.BoktaiGPIOTest = GameBoyAdvanceBoktaiGPIO;\n" +
+		"globalThis.LightSensorTest = GameBoyAdvanceLightSensor;\n" +
+		"globalThis.TiltSensorTest = GameBoyAdvanceTiltSensor;",
 	context
 );
 vm.runInContext(
@@ -104,6 +206,11 @@ vm.runInContext(
 		"globalThis.CPUTest = ARMCore;",
 	context
 );
+vm.runInContext(
+	fs.readFileSync(path.join(root, "js/state-store.js"), "utf8"),
+	context
+);
+context.GameBoyAdvanceStateSlots = context.window.GameBoyAdvanceStateSlots;
 vm.runInContext(
 	`${gbaSource}\n` + "globalThis.GBATest = GameBoyAdvance;",
 	context
@@ -126,6 +233,11 @@ const Video = context.VideoTest;
 const IRQ = context.IRQTest;
 const IO = context.IOTest;
 const Keypad = context.KeypadTest;
+const WarioGPIO = context.WarioGPIOTest;
+const CartridgeRumble = context.RumbleGPIOTest;
+const BoktaiGPIO = context.BoktaiGPIOTest;
+const LightSensor = context.LightSensorTest;
+const TiltSensor = context.TiltSensorTest;
 const SIO = context.SIOTest;
 const Audio = context.AudioTest;
 const GPIO = context.GPIOTest;
@@ -134,6 +246,173 @@ const Serializer = context.SerializerTest;
 const Pointer = context.PointerTest;
 const CPU = context.CPUTest;
 const GBA = context.GBATest;
+
+test("fullscreen uses the standard API without changing canvas resolution", async () => {
+	let calledOn;
+	const target = {
+		requestFullscreen() {
+			calledOn = this;
+			return Promise.resolve();
+		}
+	};
+	const { fullScreen, exitButton, screen, status } = makeFullscreenHarness(target);
+
+	assert.equal(await fullScreen(), true);
+	assert.equal(calledOn, target);
+	assert.equal(screen.width, 480);
+	assert.equal(screen.height, 320);
+	assert.equal(status.hidden, true);
+	assert.equal(exitButton.focused, true);
+});
+
+for (const method of [
+	"webkitRequestFullscreen",
+	"webkitRequestFullScreen",
+	"mozRequestFullScreen",
+	"msRequestFullscreen"
+]) {
+	test(`fullscreen supports the ${method} browser API`, async () => {
+		let calledOn;
+		const target = {
+			[method]() {
+				calledOn = this;
+			}
+		};
+		const { fullScreen, status } = makeFullscreenHarness(target);
+
+		assert.equal(await fullScreen(), true);
+		assert.equal(calledOn, target);
+		assert.equal(status.hidden, true);
+	});
+}
+
+test("fullscreen reports unsupported browsers and rejected requests", async () => {
+	const unsupported = makeFullscreenHarness({});
+	assert.equal(await unsupported.fullScreen(), false);
+	assert.equal(unsupported.status.hidden, false);
+	assert.match(unsupported.status.textContent, /不支持全屏/);
+
+	const denied = makeFullscreenHarness({
+		requestFullscreen() {
+			return Promise.reject(new Error("permission denied"));
+		}
+	});
+	assert.equal(await denied.fullScreen(), false);
+	assert.equal(denied.status.hidden, false);
+	assert.match(denied.status.textContent, /全屏启动失败/);
+
+	const threw = makeFullscreenHarness({
+		requestFullscreen() {
+			throw new Error("fullscreen unavailable");
+		}
+	});
+	assert.equal(await threw.fullScreen(), false);
+	assert.equal(threw.status.hidden, false);
+	assert.match(threw.status.textContent, /全屏启动失败/);
+});
+
+test("fullscreen exit uses the standard and prefixed document APIs", async () => {
+	for (const method of [
+		"exitFullscreen",
+		"webkitExitFullscreen",
+		"webkitCancelFullScreen",
+		"mozCancelFullScreen",
+		"msExitFullscreen"
+	]) {
+		let calledOn;
+		const harness = makeFullscreenHarness({}, {
+			[method]() {
+				calledOn = this;
+			}
+		});
+		assert.equal(await harness.exitFullScreen(), true);
+		assert.equal(calledOn, harness.document);
+		assert.equal(harness.status.hidden, true);
+	}
+});
+
+test("fullscreen exit reports missing and rejected browser APIs", async () => {
+	const unsupported = makeFullscreenHarness({});
+	assert.equal(await unsupported.exitFullScreen(), false);
+	assert.equal(unsupported.status.hidden, false);
+	assert.match(unsupported.status.textContent, /无法退出全屏/);
+
+	const denied = makeFullscreenHarness({}, {
+		exitFullscreen() {
+			return Promise.reject(new Error("permission denied"));
+		}
+	});
+	assert.equal(await denied.exitFullScreen(), false);
+	assert.equal(denied.status.hidden, false);
+	assert.match(denied.status.textContent, /无法退出全屏/);
+});
+
+test("fullscreen moves focus to its exit control and restores it on exit", async () => {
+	const harness = makeFullscreenHarness(
+		{ requestFullscreen() {} },
+		{ exitFullscreen() {} }
+	);
+
+	assert.equal(await harness.fullScreen(), true);
+	assert.equal(harness.document.activeElement, harness.exitButton);
+	assert.equal(await harness.exitFullScreen(), true);
+	assert.equal(harness.document.activeElement, harness.originalFocus);
+	assert.equal(harness.originalFocus.focused, true);
+});
+
+test("browser fullscreen change events restore focus after Escape exit", async () => {
+	for (const eventName of [
+		"fullscreenchange",
+		"webkitfullscreenchange",
+		"mozfullscreenchange",
+		"MSFullscreenChange"
+	]) {
+		const harness = makeFullscreenHarness({ requestFullscreen() {} });
+		assert.equal(await harness.fullScreen(), true);
+		harness.document.fullscreenElement = harness.target;
+		harness.dispatchFullscreenChange(eventName);
+		assert.equal(harness.document.activeElement, harness.exitButton);
+
+		harness.document.fullscreenElement = null;
+		harness.dispatchFullscreenChange(eventName);
+		assert.equal(harness.document.activeElement, harness.originalFocus);
+	}
+});
+
+test("fullscreen layout preserves the game ratio and provides an exit control", () => {
+	for (const prefix of [
+		":fullscreen",
+		":-webkit-full-screen",
+		":-moz-full-screen",
+		":-ms-fullscreen"
+	]) {
+		const containerSelector = `#console${prefix}`;
+		const containerIndex = fullscreenCssSource.indexOf(containerSelector);
+		assert.notEqual(containerIndex, -1, `${containerSelector} rule should exist`);
+		const containerOpen = fullscreenCssSource.indexOf("{", containerIndex);
+		const containerClose = fullscreenCssSource.indexOf("}", containerOpen);
+		const containerRule = fullscreenCssSource.slice(containerOpen, containerClose);
+		assert.match(containerRule, /width:\s*100vw/);
+		assert.match(containerRule, /height:\s*100vh/);
+		assert.notEqual(
+			fullscreenCssSource.indexOf(`${containerSelector} .fullscreen-exit`),
+			-1,
+			`${containerSelector} should reveal the exit control`
+		);
+
+		const screenSelector = `${containerSelector} #screen`;
+		const screenIndex = fullscreenCssSource.indexOf(screenSelector);
+		assert.notEqual(screenIndex, -1, `${screenSelector} rule should exist`);
+		const screenOpen = fullscreenCssSource.indexOf("{", screenIndex);
+		const screenClose = fullscreenCssSource.indexOf("}", screenOpen);
+		const screenRule = fullscreenCssSource.slice(screenOpen, screenClose);
+		assert.match(screenRule, /width:\s*100%/);
+		assert.match(screenRule, /height:\s*100%/);
+		assert.match(screenRule, /object-fit:\s*contain/);
+	}
+	assert.match(indexHtmlSource, /<canvas id="screen" width="480" height="320"/);
+	assert.match(indexHtmlSource, /onclick="exitFullScreen\(\)"/);
+});
 
 test("pausing persists cartridge writes that have not reached local storage", () => {
 	for (const state of [
@@ -310,7 +589,6 @@ test("frame pacing catches up without adding waits when emulation falls behind",
 	}
 });
 
-
 test("stable playback prevents duplicate loops and stale callbacks after resume", () => {
 	const callbacks = [];
 	const previousQueueFrame = context.queueFrame;
@@ -338,6 +616,7 @@ test("stable playback prevents duplicate loops and stale callbacks after resume"
 			throttle: 16,
 			audio: { pause() {} },
 			mmu: { save: null },
+			flushPendingSavedata() {},
 			video: { renderPath: { worker: null } },
 			advanceFrame() { ++advanced; }
 		};
@@ -377,6 +656,175 @@ test("stable playback prevents duplicate loops and stale callbacks after resume"
 			delete context.clearTimeout;
 		} else {
 			context.clearTimeout = previousClearTimeout;
+		}
+	}
+});
+
+test("pagehide persists the latest pending battery save", () => {
+	const previousAddEventListener = context.window.addEventListener;
+	const previousQueueFrame = context.window.queueFrame;
+	const listeners = Object.create(null);
+	context.window.addEventListener = (type, callback) => {
+		listeners[type] = callback;
+	};
+	const events = [];
+	try {
+		const gba = new GBA();
+		gba.mmu.save = { writePending: true };
+		gba.mmu.saveNeedsFlush = () => gba.mmu.save.writePending;
+		gba.mmu.flushSave = () => {
+			events.push("flush");
+			gba.mmu.save.writePending = false;
+		};
+		gba.seenSave = true;
+		gba.storeSavedata = () => {
+			events.push("store");
+			return true;
+		};
+
+		assert.equal(typeof listeners.pagehide, "function");
+		listeners.pagehide();
+		assert.deepEqual(events, ["store", "flush"]);
+		assert.equal(gba.seenSave, false);
+	} finally {
+		if (previousAddEventListener === undefined) {
+			delete context.window.addEventListener;
+		} else {
+			context.window.addEventListener = previousAddEventListener;
+		}
+		if (previousQueueFrame === undefined) {
+			delete context.window.queueFrame;
+		} else {
+			context.window.queueFrame = previousQueueFrame;
+		}
+	}
+});
+
+test("reported emulator FPS measures the latest sixty frame intervals", () => {
+	const previousDate = context.Date;
+	const previousPerformance = context.window.performance;
+	const previousQueueFrame = context.queueFrame;
+	let now = 1000;
+	let wallClock = 5000;
+	const callbacks = [];
+	const reports = [];
+	context.Date = { now: () => wallClock };
+	context.window.performance = { now: () => now };
+	context.queueFrame = (callback) => callbacks.push(callback);
+	try {
+		const gba = Object.create(GBA.prototype);
+		gba.running = false;
+		gba.paused = false;
+		gba.runGeneration = 0;
+		gba.audio = { pause() {} };
+		gba.video = { renderPath: { worker: null } };
+		gba.reportFPS = (fps) => reports.push(fps);
+		gba.advanceFrame = () => {};
+
+		gba.runStable();
+		for (let frame = 0; frame < 60; ++frame) {
+			now += 16;
+			wallClock += frame % 2 ? -1000 : 5000;
+			callbacks.shift()();
+		}
+		assert.equal(reports.length, 1);
+		assert.equal(reports[0], 62.5);
+	} finally {
+		if (previousDate === undefined) {
+			delete context.Date;
+		} else {
+			context.Date = previousDate;
+		}
+		if (previousPerformance === undefined) {
+			delete context.window.performance;
+		} else {
+			context.window.performance = previousPerformance;
+		}
+		if (previousQueueFrame === undefined) {
+			delete context.queueFrame;
+		} else {
+			context.queueFrame = previousQueueFrame;
+		}
+	}
+});
+
+test("reported emulator FPS stays finite when the clock does not advance", () => {
+	const previousPerformance = context.window.performance;
+	const previousQueueFrame = context.queueFrame;
+	const callbacks = [];
+	const reports = [];
+	context.window.performance = { now: () => 1000 };
+	context.queueFrame = (callback) => callbacks.push(callback);
+	try {
+		const gba = Object.create(GBA.prototype);
+		gba.running = false;
+		gba.paused = false;
+		gba.runGeneration = 0;
+		gba.audio = { pause() {} };
+		gba.video = { renderPath: { worker: null } };
+		gba.reportFPS = (fps) => reports.push(fps);
+		gba.advanceFrame = () => {};
+
+		gba.runStable();
+		for (let frame = 0; frame < 60; ++frame) {
+			callbacks.shift()();
+		}
+		assert.deepEqual(reports, [0]);
+	} finally {
+		if (previousPerformance === undefined) {
+			delete context.window.performance;
+		} else {
+			context.window.performance = previousPerformance;
+		}
+		if (previousQueueFrame === undefined) {
+			delete context.queueFrame;
+		} else {
+			context.queueFrame = previousQueueFrame;
+		}
+	}
+});
+
+test("reported emulator FPS falls back to the wall clock without performance.now", () => {
+	const previousDate = context.Date;
+	const previousPerformance = context.window.performance;
+	const previousQueueFrame = context.queueFrame;
+	let now = 0;
+	const callbacks = [];
+	const reports = [];
+	context.Date = { now: () => now };
+	delete context.window.performance;
+	context.queueFrame = (callback) => callbacks.push(callback);
+	try {
+		const gba = Object.create(GBA.prototype);
+		gba.running = false;
+		gba.paused = false;
+		gba.runGeneration = 0;
+		gba.audio = { pause() {} };
+		gba.video = { renderPath: { worker: null } };
+		gba.reportFPS = (fps) => reports.push(fps);
+		gba.advanceFrame = () => {};
+
+		gba.runStable();
+		for (let frame = 0; frame < 60; ++frame) {
+			now += 16;
+			callbacks.shift()();
+		}
+		assert.equal(reports[0], 62.5);
+	} finally {
+		if (previousDate === undefined) {
+			delete context.Date;
+		} else {
+			context.Date = previousDate;
+		}
+		if (previousPerformance === undefined) {
+			delete context.window.performance;
+		} else {
+			context.window.performance = previousPerformance;
+		}
+		if (previousQueueFrame === undefined) {
+			delete context.queueFrame;
+		} else {
+			context.queueFrame = previousQueueFrame;
 		}
 	}
 });
@@ -897,7 +1345,7 @@ function timedDivisionHarness(nextEvent) {
 	return { irq, cpu };
 }
 
-function saveMemoryMmu(saveMarker) {
+function saveMemoryMmu(saveMarker, productCode, keypad) {
 	const mmu = new MMU();
 	mmu.cpu = { gprs: [], PC: 15, instructionWidth: 4 };
 	mmu.core = {
@@ -909,11 +1357,19 @@ function saveMemoryMmu(saveMarker) {
 		},
 		irq: { dma: [{}, {}, {}, { count: 0, enable: false }] }
 	};
+	if (keypad) {
+		mmu.core.keypad = keypad;
+	}
 	mmu.clear();
 
 	const rom = new ArrayBuffer(0x200);
 	const view = new DataView(rom);
 	view.setUint8(0xb2, 0x96);
+	if (productCode) {
+		for (let index = 0; index < productCode.length && index < 4; ++index) {
+			view.setUint8(0xac + index, productCode.charCodeAt(index));
+		}
+	}
 	for (let index = 0; index < saveMarker.length; ++index) {
 		view.setUint8(0xe4 + index, saveMarker.charCodeAt(index));
 	}
@@ -1172,6 +1628,15 @@ test("replacing Flash and EEPROM saves resets partial cartridge commands", () =>
 	assert.equal(flash.second, 0);
 	assert.equal(flash.command, 0);
 	assert.equal(flash.pendingCommand, 0);
+	assert.equal(flash.pageWriteBytesRemaining, 0);
+
+	const atmel = new FlashSavedata(0x10000, true);
+	atmel.command = atmel.COMMAND_WRITE;
+	atmel.pageWriteBytesRemaining = 0x7f;
+	atmel.replaceData(new ArrayBuffer(0x10000));
+	assert.equal(atmel.isAtmel, true);
+	assert.equal(atmel.command, 0);
+	assert.equal(atmel.pageWriteBytesRemaining, 0);
 
 	const eeprom = new EEPROMSavedata(0x2000, {
 		core: { irq: { dma: [{}, {}, {}, { count: 9, enable: false }] } }
@@ -1204,11 +1669,191 @@ test("EEPROM browser persistence stores only the detected raw save size", () => 
 		const gba = Object.create(GBA.prototype);
 		gba.mmu = mmu;
 		gba.SYS_ID = "test.emulator";
+		let storedCode = null;
+		gba.onSavedataStored = (code) => { storedCode = code; };
 		gba.encodeBase64 = (view) => "bytes:" + view.byteLength;
-		gba.storeSavedata();
+		assert.equal(gba.storeSavedata(), true);
+		assert.equal(storedCode, "TEST");
 		assert.equal(localStorage["test.emulator.TEST"], "bytes:512");
 	} finally {
 		context.window = originalWindow;
+	}
+});
+
+test("battery persistence delegates to the browser adapter using raw byte buffers", () => {
+	const originalWindow = context.window;
+	context.window = {
+		get localStorage() {
+			throw new Error("core must not access browser storage through the adapter");
+		}
+	};
+	try {
+		const mmu = saveMemoryMmu("SRAM_V", "TEST");
+		const gba = Object.create(GBA.prototype);
+		let storedCode = "";
+		let storedBytes = null;
+		gba.mmu = mmu;
+		gba.savedataStorage = {
+			write(code, bytes) {
+				storedCode = code;
+				storedBytes = Uint8Array.from(bytes);
+			},
+			read(code) {
+				assert.equal(code, "TEST");
+				return storedBytes;
+			}
+		};
+		gba.WARN = () => {};
+		mmu.save.view.setUint8(0, 0x42);
+		mmu.save.view.setUint8(mmu.save.buffer.byteLength - 1, 0x24);
+
+		assert.equal(gba.storeSavedata(), true);
+		assert.equal(storedCode, "TEST");
+		assert.equal(storedBytes.byteLength, mmu.SIZE_CART_SRAM);
+		new Uint8Array(mmu.save.buffer).fill(0);
+		assert.equal(gba.retrieveSavedata(), true);
+		assert.equal(mmu.save.view.getUint8(0), 0x42);
+		assert.equal(
+			mmu.save.view.getUint8(mmu.save.buffer.byteLength - 1),
+			0x24
+		);
+	} finally {
+		context.window = originalWindow;
+	}
+});
+
+test("ROM-aware battery persistence uses the resolved full ROM identity", async () => {
+	const originalIdentifyRom = context.GameBoyAdvanceStateSlots.identifyRom;
+	const cart = { code: "TEST", identity: "gbajs2-v1:TEST:1024:" + "a".repeat(64) };
+	const reads = [];
+	const mmu = { cart };
+	const gba = Object.create(GBA.prototype);
+	let applied = null;
+	context.GameBoyAdvanceStateSlots.identifyRom = (input) => Promise.resolve(input.identity);
+	try {
+		gba.mmu = mmu;
+		gba.WARN = () => {};
+		gba.setSavedata = (bytes) => { applied = Array.from(bytes); };
+		gba.savedataStorage = {
+			readForRom(code, identity) {
+				reads.push([code, identity]);
+				return { data: Uint8Array.of(0x21, 0x22), legacy: false };
+			}
+		};
+
+		assert.equal(await gba.retrieveSavedata(), true);
+		assert.deepEqual(reads, [["TEST", cart.identity]]);
+		assert.equal(gba.saveRomIdentity, cart.identity);
+		assert.equal(gba.savedataSource, "rom");
+		assert.deepEqual(applied, [0x21, 0x22]);
+	} finally {
+		context.GameBoyAdvanceStateSlots.identifyRom = originalIdentifyRom;
+	}
+});
+
+test("an identity lookup cannot load a save after its cartridge was replaced", async () => {
+	const originalIdentifyRom = context.GameBoyAdvanceStateSlots.identifyRom;
+	let resolveIdentity;
+	const originalCart = { code: "TEST" };
+	const replacementCart = { code: "TEST" };
+	let reads = 0;
+	let applied = false;
+	const mmu = { cart: originalCart };
+	const gba = Object.create(GBA.prototype);
+	context.GameBoyAdvanceStateSlots.identifyRom = () => new Promise((resolve) => {
+		resolveIdentity = resolve;
+	});
+	try {
+		gba.mmu = mmu;
+		gba.WARN = () => {};
+		gba.setSavedata = () => { applied = true; };
+		gba.savedataStorage = {
+			readForRom() {
+				++reads;
+				return { data: Uint8Array.of(1), legacy: false };
+			}
+		};
+		const retrieval = gba.retrieveSavedata();
+		await Promise.resolve();
+		mmu.cart = replacementCart;
+		resolveIdentity("gbajs2-v1:TEST:1024:" + "a".repeat(64));
+
+		assert.equal(await retrieval, false);
+		assert.equal(reads, 0);
+		assert.equal(applied, false);
+	} finally {
+		context.GameBoyAdvanceStateSlots.identifyRom = originalIdentifyRom;
+	}
+});
+
+test("a pending battery write keeps the old cartridge identity and byte snapshot", async () => {
+	const originalIdentifyRom = context.GameBoyAdvanceStateSlots.identifyRom;
+	let resolveIdentity;
+	const identity = "gbajs2-v1:TEST:1024:" + "a".repeat(64);
+	const mmu = saveMemoryMmu("SRAM_V", "TEST");
+	const oldCart = mmu.cart;
+	const replacementCart = { code: "TEST" };
+	const gba = Object.create(GBA.prototype);
+	const writes = [];
+	context.GameBoyAdvanceStateSlots.identifyRom = () => new Promise((resolve) => {
+		resolveIdentity = resolve;
+	});
+	try {
+		gba.mmu = mmu;
+		gba.WARN = () => {};
+		gba.savedataStorage = {
+			readForRom() { return null; },
+			writeForRom(code, romIdentity, bytes) {
+				writes.push({ code, romIdentity, bytes: Array.from(bytes) });
+			}
+		};
+		const retrieval = gba.retrieveSavedata();
+		await Promise.resolve();
+		mmu.save.view.setUint8(0, 0x41);
+		assert.equal(gba.storeSavedata(), true);
+		mmu.save.view.setUint8(0, 0x99);
+		mmu.cart = replacementCart;
+		resolveIdentity(identity);
+		assert.equal(await retrieval, false);
+		await Promise.resolve();
+		assert.equal(oldCart.code, "TEST");
+		assert.equal(writes.length, 1);
+		assert.equal(writes[0].code, "TEST");
+		assert.equal(writes[0].romIdentity, identity);
+		assert.equal(writes[0].bytes[0], 0x41);
+	} finally {
+		context.GameBoyAdvanceStateSlots.identifyRom = originalIdentifyRom;
+	}
+});
+
+test("ROM loading waits for battery save retrieval before reporting ready", async () => {
+	const originalFileReader = context.FileReader;
+	let reader;
+	let resolveSavedata;
+	context.FileReader = class DelayedFileReader {
+		constructor() { reader = this; }
+		readAsArrayBuffer() {}
+	};
+	try {
+		const gba = Object.create(GBA.prototype);
+		const results = [];
+		let complete;
+		const completed = new Promise((resolve) => { complete = resolve; });
+		gba.setRom = () => {
+			gba.savedataReady = new Promise((resolve) => { resolveSavedata = resolve; });
+			return true;
+		};
+		gba.loadRomFromFile(new ArrayBuffer(0xc0), (result) => {
+			results.push(result);
+			complete();
+		});
+		reader.onload({ target: { result: new ArrayBuffer(0xc0) } });
+		assert.deepEqual(results, []);
+		resolveSavedata(false);
+		await completed;
+		assert.deepEqual(results, [true]);
+	} finally {
+		context.FileReader = originalFileReader;
 	}
 });
 
@@ -1230,7 +1875,7 @@ test("EEPROM save data round-trips through browser storage without padding 512-b
 		const sourceGBA = Object.create(GBA.prototype);
 		sourceGBA.mmu = sourceMMU;
 		sourceGBA.SYS_ID = "test.emulator";
-		sourceGBA.storeSavedata();
+		assert.equal(sourceGBA.storeSavedata(), true);
 		assert.equal(localStorage["test.emulator.TEST"].length, 684);
 
 		const destinationMMU = saveMemoryMmu("EEPROM_V");
@@ -1255,6 +1900,24 @@ test("EEPROM save data round-trips through browser storage without padding 512-b
 		} else {
 			context.atob = originalAtob;
 		}
+	}
+});
+
+test("battery save persistence reports disabled browser storage", () => {
+	const originalWindow = context.window;
+	context.window = {
+		get localStorage() {
+			throw new Error("storage denied");
+		}
+	};
+	try {
+		const gba = Object.create(GBA.prototype);
+		gba.mmu = saveMemoryMmu("SRAM_V");
+		gba.SYS_ID = "test.emulator";
+		gba.WARN = () => {};
+		assert.equal(gba.storeSavedata(), false);
+	} finally {
+		context.window = originalWindow;
 	}
 });
 
@@ -1409,7 +2072,7 @@ test("32-bit memory accesses charge VRAM and OAM waitstates to the right regions
 });
 
 test("Flash byte commands remain safe through halfword and word cartridge writes", () => {
-	const mmu = saveMemoryMmu("FLASH_V");
+	const mmu = saveMemoryMmu("FLASH512_V");
 	const base = mmu.BASE_CART_SRAM;
 	const save = mmu.save;
 
@@ -1422,6 +2085,46 @@ test("Flash byte commands remain safe through halfword and word cartridge writes
 	assert.equal(save.second, 0);
 	assert.equal(save.idMode, true);
 	assert.equal(mmu.loadU16(base), ((save.id & 0xff) * 0x101) & 0xffff);
+});
+
+test("FLASH_V identifies the Atmel chip and performs 128-byte page programming", () => {
+	const mmu = saveMemoryMmu("FLASH_V");
+	const base = mmu.BASE_CART_SRAM;
+	const save = mmu.save;
+	assert.ok(save instanceof FlashSavedata);
+	assert.equal(save.isAtmel, true);
+
+	mmu.store8(base + 0x5555, 0xaa);
+	mmu.store8(base + 0x2aaa, 0x55);
+	mmu.store8(base + 0x5555, save.COMMAND_ID);
+	assert.equal(mmu.loadU8(base), 0x1f);
+	assert.equal(mmu.loadU8(base + 1), 0x3d);
+
+	// Programming one byte clears the entire 128-byte Atmel page first.
+	const pageStart = 0x1000;
+	new Uint8Array(save.buffer).fill(0, pageStart, pageStart + 0x80);
+	save.view.setUint8(pageStart - 1, 0x39);
+	save.view.setUint8(pageStart + 0x80, 0x72);
+	save.writePending = false;
+	mmu.store8(base + 0x5555, 0xf0);
+	mmu.store8(base + 0x5555, 0xaa);
+	mmu.store8(base + 0x2aaa, 0x55);
+	mmu.store8(base + 0x5555, save.COMMAND_WRITE);
+	mmu.store8(base + pageStart, 0x5a);
+
+	assert.equal(save.view.getUint8(pageStart), 0x5a);
+	assert.equal(save.view.getUint8(pageStart + 1), 0xff);
+	assert.equal(save.view.getUint8(pageStart + 0x7f), 0xff);
+	assert.equal(save.view.getUint8(pageStart - 1), 0x39);
+	assert.equal(save.view.getUint8(pageStart + 0x80), 0x72);
+	assert.equal(save.pageWriteBytesRemaining, 0x7f);
+	assert.equal(save.writePending, true);
+	for (let index = 1; index < 0x80; ++index) {
+		mmu.store8(base + pageStart + index, (index * 7) & 0xff);
+	}
+	assert.equal(save.view.getUint8(pageStart + 0x7f), (0x7f * 7) & 0xff);
+	assert.equal(save.pageWriteBytesRemaining, 0);
+	assert.equal(save.command, 0);
 });
 
 test("Flash chip and sector erases are marked for persistent save", () => {
@@ -1470,6 +2173,122 @@ test("Flash chip and sector erases are marked for persistent save", () => {
 	gba.pause();
 	assert.equal(persistedSectorByte, 0xff);
 	assert.equal(mmu.saveNeedsFlush(), false);
+});
+
+test("Flash byte programming keeps its timing window without DQ7 sector polling", () => {
+	const mmu = saveMemoryMmu("FLASH1M_V");
+	const base = mmu.BASE_CART_SRAM;
+	const save = mmu.save;
+	mmu.cpu.cycles = 100;
+	save.view.setUint8(0x1234, 0x05);
+	save.view.setUint8(0x2234, 0x05);
+	save.view.setUint8(0x1234 + 0x10000, 0x56);
+
+	mmu.store8(base + 0x5555, 0xaa);
+	mmu.store8(base + 0x2aaa, 0x55);
+	mmu.store8(base + 0x5555, save.COMMAND_WRITE);
+	mmu.store8(base + 0x1234, 0x25);
+
+	assert.equal(save.busyUntil, 750);
+	assert.equal(save.busySector, -1, "programming does not select an erase polling sector");
+	assert.equal(mmu.loadU8(base + 0x1234), 0x25);
+	assert.equal(mmu.load8(base + 0x1234), 0x25);
+	assert.equal(mmu.loadU8(base + 0x2234), 0x05, "neighbor sector reads real data");
+	mmu.store8(base + 0x5555, 0xaa);
+	mmu.store8(base + 0x2aaa, 0x55);
+	mmu.store8(base + 0x5555, save.COMMAND_SWITCH_BANK);
+	mmu.store8(base, 1);
+	assert.equal(mmu.loadU8(base + 0x1234), 0x56, "other bank reads its data");
+	mmu.store8(base + 0x5555, 0xaa);
+	mmu.store8(base + 0x2aaa, 0x55);
+	mmu.store8(base + 0x5555, save.COMMAND_SWITCH_BANK);
+	mmu.store8(base, 0);
+	assert.equal(mmu.loadU8(base + 0x1234), 0x25, "returning to the programmed bank reads data");
+
+	mmu.cpu.cycles = 749;
+	assert.equal(mmu.loadU8(base + 0x1234), 0x25);
+	mmu.cpu.cycles = 750;
+	assert.equal(mmu.loadU8(base + 0x1234), 0x25);
+	assert.equal(save.busyUntil, 0);
+});
+
+test("specific Flash save markers take precedence over a generic FLASH_V marker", () => {
+	const mmu = saveMemoryMmu("FLASH_V FLASH512_V");
+	assert.equal(mmu.cart.saveType, "FLASH512_V");
+	assert.equal(mmu.save.isAtmel, false);
+
+	const largerFlash = saveMemoryMmu("FLASH_V FLASH1M_V");
+	assert.equal(largerFlash.cart.saveType, "FLASH1M_V");
+	assert.equal(largerFlash.save.buffer.byteLength, 0x20000);
+
+	const exactSize = saveMemoryMmu("FLASH512_V FLASH1M_V");
+	assert.equal(exactSize.cart.saveType, "FLASH512_V");
+});
+
+test("Flash sector erase aligns arbitrary addresses and times only that sector", () => {
+	const mmu = saveMemoryMmu("FLASH1M_V");
+	const base = mmu.BASE_CART_SRAM;
+	const save = mmu.save;
+	mmu.cpu.cycles = 1000;
+	save.view.setUint8(0x1000, 0x12);
+	save.view.setUint8(0x1fff, 0x34);
+	save.view.setUint8(0x2000, 0x56);
+	save.view.setUint8(0x11000, 0x78);
+
+	mmu.store8(base + 0x5555, 0xaa);
+	mmu.store8(base + 0x2aaa, 0x55);
+	mmu.store8(base + 0x5555, save.COMMAND_ERASE);
+	mmu.store8(base + 0x5555, 0xaa);
+	mmu.store8(base + 0x2aaa, 0x55);
+	mmu.store8(base + 0x1a35, save.COMMAND_ERASE_SECTOR);
+
+	assert.equal(save.view.getUint8(0x1000), 0xff);
+	assert.equal(save.view.getUint8(0x1fff), 0xff);
+	assert.equal(save.view.getUint8(0x2000), 0x56);
+	assert.equal(save.view.getUint8(0x11000), 0x78);
+	assert.equal(mmu.loadU8(base + 0x1000), 0x00);
+	assert.equal(mmu.loadU8(base + 0x2000), 0x56, "neighbor sector is not busy");
+
+	mmu.cpu.cycles = 30999;
+	assert.equal(mmu.loadU8(base + 0x1000), 0x00);
+	mmu.cpu.cycles = 31000;
+	assert.equal(mmu.loadU8(base + 0x1000), 0xff);
+});
+
+test("Flash busy polling clears safely when CPU cycles move backwards", () => {
+	const mmu = saveMemoryMmu("FLASH512_V");
+	const base = mmu.BASE_CART_SRAM;
+	const save = mmu.save;
+	mmu.cpu.cycles = 1000;
+	mmu.store8(base + 0x5555, 0xaa);
+	mmu.store8(base + 0x2aaa, 0x55);
+	mmu.store8(base + 0x5555, save.COMMAND_WRITE);
+	mmu.store8(base + 0x1234, 0x21);
+	assert.equal(mmu.loadU8(base + 0x1234), 0x21);
+
+	mmu.cpu.cycles = 100;
+	assert.equal(mmu.loadU8(base + 0x1234), 0x21);
+	assert.equal(save.busyUntil, 0);
+});
+
+test("Flash busy polling does not leak across a save-state restore", () => {
+	const mmu = saveMemoryMmu("FLASH512_V");
+	const base = mmu.BASE_CART_SRAM;
+	const save = mmu.save;
+	mmu.cpu.cycles = 1000;
+	mmu.store8(base + 0x5555, 0xaa);
+	mmu.store8(base + 0x2aaa, 0x55);
+	mmu.store8(base + 0x5555, save.COMMAND_WRITE);
+	mmu.store8(base + 0x1234, 0x21);
+	assert.equal(mmu.loadU8(base + 0x1234), 0x21);
+
+	mmu.defrost({
+		ram: new ArrayBuffer(mmu.SIZE_WORKING_RAM),
+		iram: new ArrayBuffer(mmu.SIZE_WORKING_IRAM)
+	});
+
+	assert.equal(save.busyUntil, 0);
+	assert.equal(mmu.loadU8(base + 0x1234), 0x21);
 });
 
 test("GPIO register windows accept word writes without aborting the game", () => {
@@ -1831,6 +2650,144 @@ test("renderer transfers immutable memory snapshots to its worker without duplic
 		8
 	);
 	assert.equal(proxy.scanlineQueue.length, 0);
+});
+
+test("render proxy returns a transferred frame buffer after the canvas consumes it", () => {
+	const postedMessages = [];
+	class WorkerStub {
+		postMessage(message, transferables) {
+			postedMessages.push({ message, transferables });
+		}
+		terminate() {}
+	}
+	context.Worker = WorkerStub;
+	context.window.location = { search: "" };
+	context.ImageData = class ImageDataStub {
+		constructor(data, width, height) {
+			this.data = data;
+			this.width = width;
+			this.height = height;
+		}
+	};
+	const proxy = new RenderProxy();
+	const frameBuffer = vm.runInContext("new ArrayBuffer(240 * 160 * 4)", context);
+	let drawnImage;
+	proxy.caller = {
+		HORIZONTAL_PIXELS: 240,
+		VERTICAL_PIXELS: 160,
+		finishDraw(image) {
+			drawnImage = image;
+			assert.equal(image.data.buffer, frameBuffer);
+		}
+	};
+	proxy.delay = 1;
+	proxy.worker.onmessage({
+		data: { type: "finish", backing: frameBuffer, frame: 1 }
+	});
+
+	assert.equal(drawnImage.width, 240);
+	assert.equal(drawnImage.height, 160);
+	assert.equal(postedMessages.length, 1);
+	assert.equal(postedMessages[0].message.type, "backing");
+	assert.equal(postedMessages[0].message.backing, frameBuffer);
+	assert.equal(postedMessages[0].transferables.length, 1);
+	assert.equal(postedMessages[0].transferables[0], frameBuffer);
+	assert.equal(proxy.backing, null);
+	assert.equal(proxy.delay, 0);
+});
+
+test("renderer worker transfers its frame buffer and accepts it back for reuse", () => {
+	const workerContext = vm.createContext({ console, Blob });
+	workerContext.importScripts = () => {};
+	workerContext.self = {
+		messages: [],
+		postMessage(message, transferables) {
+			this.messages.push({ message, transferables });
+		}
+	};
+	vm.runInContext(videoSource, workerContext);
+	vm.runInContext(
+		fs.readFileSync(path.join(root, "js/video/worker.js"), "utf8"),
+		workerContext
+	);
+	const frameBuffer = vm.runInContext(
+		"new Uint8ClampedArray(240 * 160 * 4).buffer",
+		workerContext
+	);
+	workerContext.self.onmessage({
+		data: { type: "clear", SIZE_VRAM: 0x18000, SIZE_OAM: 0x400 }
+	});
+	workerContext.self.onmessage({
+		data: { type: "start", backing: { data: new Uint8ClampedArray(frameBuffer) } }
+	});
+	workerContext.self.finishDraw({ data: new Uint8ClampedArray(frameBuffer) });
+	const response = workerContext.self.messages[0];
+	assert.equal(response.message.type, "finish");
+	assert.equal(response.message.backing, frameBuffer);
+	assert.equal(response.transferables.length, 1);
+	assert.equal(response.transferables[0], frameBuffer);
+
+	const returnedBuffer = vm.runInContext(
+		"new ArrayBuffer(240 * 160 * 4)",
+		workerContext
+	);
+	workerContext.self.onmessage({
+		data: { type: "backing", backing: returnedBuffer }
+	});
+	assert.equal(workerContext.video.pixelData.data.buffer, returnedBuffer);
+	assert.equal(workerContext.video.pixelData32.buffer, returnedBuffer);
+	assert.doesNotThrow(() => workerContext.self.onmessage({
+		data: { type: "finish", frame: 2, scanlines: [] }
+	}));
+});
+
+test("renderer worker reports render time only while profiling is enabled", () => {
+	let now = 0;
+	const workerContext = vm.createContext({
+		console,
+		Blob,
+		performance: { now: () => ++now }
+	});
+	workerContext.importScripts = () => {};
+	workerContext.self = {
+		messages: [],
+		postMessage(message, transferables) {
+			this.messages.push({ message, transferables });
+		}
+	};
+	vm.runInContext(videoSource, workerContext);
+	vm.runInContext(
+		fs.readFileSync(path.join(root, "js/video/worker.js"), "utf8"),
+		workerContext
+	);
+	workerContext.self.onmessage({
+		data: { type: "clear", SIZE_VRAM: 0x18000, SIZE_OAM: 0x400 }
+	});
+	workerContext.self.onmessage({
+		data: {
+			type: "start",
+			backing: { data: new Uint8ClampedArray(240 * 160 * 4) }
+		}
+	});
+	workerContext.self.onmessage({
+		data: { type: "finish", frame: 1, scanlines: [] }
+	});
+	const unprofiled = workerContext.self.messages.find(
+		(entry) => entry.message.type === "finish"
+	);
+	assert.equal(Object.hasOwn(unprofiled.message, "renderMs"), false);
+
+	workerContext.self.onmessage({
+		data: { type: "profile", enabled: true }
+	});
+	workerContext.self.onmessage({
+		data: { type: "finish", frame: 2, scanlines: [] }
+	});
+	const profiled = workerContext.self.messages
+		.filter((entry) => entry.message.type === "finish")
+		.at(-1);
+	assert.equal(profiled.message.frame, 2);
+	assert.ok(profiled.message.renderMs > 0);
 });
 
 test("worker VRAM snapshots copy only changed pages and preserve full resets", () => {
@@ -2924,6 +3881,7 @@ test("CPU resumes HLE division after the interrupt handler returns", () => {
 		cpu.gprs[0] = 0x7fffffff;
 		cpu.gprs[1] = 3;
 		const swi = function () { irq.swi(0x06); };
+		swi.mayStartHLEBIOSCall = true;
 		swi.writesPC = false;
 		swi.fixedJump = false;
 		swi.next = null;
@@ -2948,6 +3906,60 @@ test("CPU resumes HLE division after the interrupt handler returns", () => {
 		assert.equal(cpu.gprs[3], 0x2aaaaaaa);
 		assert.equal(irq.pendingHLEBIOSCalls.length, 0);
 	}
+});
+
+test("CPU snapshots restore ARM and Thumb execution modes", () => {
+	function makeCpu() {
+		const cpu = new CPU();
+		cpu.irq = { clear() {} };
+		cpu.resetCPU(0x08000000);
+		return cpu;
+	}
+
+	for (const execMode of [0, 1]) {
+		const savedCpu = makeCpu();
+		savedCpu.switchExecMode(execMode);
+		savedCpu.gprs[savedCpu.PC] = 0x08000100;
+		const snapshot = savedCpu.freeze();
+		assert.equal(snapshot.execMode, execMode);
+
+		const restoredCpu = makeCpu();
+		restoredCpu.switchExecMode(
+			execMode === restoredCpu.MODE_ARM
+				? restoredCpu.MODE_THUMB
+				: restoredCpu.MODE_ARM
+		);
+		restoredCpu.defrost(snapshot);
+		assert.equal(restoredCpu.execMode, execMode);
+		assert.equal(
+			restoredCpu.instructionWidth,
+			execMode === restoredCpu.MODE_ARM
+				? restoredCpu.WORD_SIZE_ARM
+				: restoredCpu.WORD_SIZE_THUMB
+		);
+		assert.equal(
+			restoredCpu.loadInstruction,
+			execMode === restoredCpu.MODE_ARM
+				? restoredCpu.loadInstructionArm
+				: restoredCpu.loadInstructionThumb
+		);
+	}
+
+	const legacySnapshot = makeCpu().freeze();
+	delete legacySnapshot.execMode;
+	const legacyRestore = makeCpu();
+	legacyRestore.switchExecMode(legacyRestore.MODE_THUMB);
+	legacyRestore.defrost(legacySnapshot);
+	assert.equal(legacyRestore.execMode, legacyRestore.MODE_THUMB);
+	assert.equal(legacyRestore.instructionWidth, legacyRestore.WORD_SIZE_THUMB);
+});
+
+test("compiled ARM and Thumb SWIs alone opt into the post-instruction HLE check", () => {
+	const cpu = new CPU();
+	assert.equal(cpu.compileArm(0xef060000).mayStartHLEBIOSCall, true);
+	assert.equal(cpu.compileThumb(0xdf06).mayStartHLEBIOSCall, true);
+	assert.equal(cpu.compileArm(0xe1a00000).mayStartHLEBIOSCall, undefined);
+	assert.equal(cpu.compileThumb(0x46c0).mayStartHLEBIOSCall, undefined);
 });
 
 test("HLE division resumes at the correct Thumb address after an IRQ", () => {
@@ -3463,6 +4475,99 @@ test("HALT advances hardware events and resumes on an enabled IRQ without IME", 
 	assert.equal(raisedCpuIRQ, false);
 });
 
+test("HALTCNT STOP enters a frozen state and only an enabled wake IRQ resumes it", () => {
+	let stopCalls = 0;
+	let haltCalls = 0;
+	const io = Object.create(IO.prototype);
+	io.HALTCNT = 0x301;
+	io.registers = new Uint16Array(0x200);
+	io.core = {
+		irq: {
+			halt() { ++haltCalls; },
+			stop() { ++stopCalls; }
+		}
+	};
+	io.store8(io.HALTCNT, 0x80);
+	assert.equal(stopCalls, 1);
+	io.store8(io.HALTCNT, 0);
+	assert.equal(haltCalls, 1, "HALT writes keep their original behavior");
+
+	const audioPauseCalls = [];
+	let raisedCpuIRQ = false;
+	const irq = new IRQ();
+	irq.io = {
+		IF: 0x202,
+		KEYCNT: 0x132,
+		keypad: { currentDown: 0x03ff },
+		registers: new Uint16Array(0x200)
+	};
+	irq.io.registers[irq.io.KEYCNT >> 1] = 0x4001; // A key interrupt enabled
+	irq.cpu = { raiseIRQ() { raisedCpuIRQ = true; } };
+	irq.core = {
+		running: true,
+		paused: false,
+		audio: { pause(value) { audioPauseCalls.push(value); } }
+	};
+	irq.dma = Array.from({ length: 4 }, () => ({ enable: false }));
+	irq.timers = Array.from({ length: 4 }, () => ({ enable: false }));
+	irq.nextEvent = 0;
+	irq.springIRQ = false;
+	irq.pendingHLEBIOSCalls = [];
+	irq.enabledIRQs = irq.MASK_KEYPAD;
+	irq.enable = false; // IE wakes STOP even when IME prevents IRQ dispatch.
+	irq.stop();
+	assert.equal(irq.stopped, true);
+	assert.deepEqual(audioPauseCalls, [true]);
+	const restoredIRQ = new IRQ();
+	const stoppedSnapshot = irq.freeze();
+	restoredIRQ.defrost(stoppedSnapshot);
+	assert.equal(restoredIRQ.stopped, true, "save states preserve STOP mode");
+	delete stoppedSnapshot.stopped;
+	restoredIRQ.defrost(stoppedSnapshot);
+	assert.equal(restoredIRQ.stopped, false, "older save states default to running");
+
+	irq.raiseIRQ(irq.IRQ_VBLANK);
+	assert.equal(irq.stopped, true, "a non-wake IRQ must not resume STOP");
+	irq.keypadInputChanged(0x03ff, 0x03fe);
+	assert.equal(irq.stopped, false);
+	assert.equal(irq.interruptFlags & irq.MASK_KEYPAD, irq.MASK_KEYPAD);
+	assert.deepEqual(audioPauseCalls, [true, false]);
+	assert.equal(raisedCpuIRQ, false);
+});
+
+test("STOP exits the frame step without spinning or retaining a stale frame", () => {
+	const gba = Object.create(GBA.prototype);
+	let steps = 0;
+	let callbacks = 0;
+	let firstStep = true;
+	gba.irq = { stopped: false };
+	gba.seenFrame = true;
+	gba.doStep = () => {
+		++callbacks;
+		return true;
+	};
+	gba.cpu = {
+		step() {
+			++steps;
+			if (firstStep) {
+				firstStep = false;
+				gba.irq.stopped = true;
+			}
+		}
+	};
+	gba.step();
+	assert.equal(steps, 1);
+	assert.equal(callbacks, 1);
+	assert.equal(gba.seenFrame, false);
+	gba.doStep = () => {
+		++callbacks;
+		throw new Error("stopped execution must not poll for another frame");
+	};
+	gba.step();
+	assert.equal(steps, 1);
+	assert.equal(callbacks, 1);
+});
+
 test("IntrWait preserves unrelated IF flags and only discards requested stale flags", () => {
 	const { irq, cpu, io } = softwareInterruptHarness();
 	const requested = irq.MASK_VBLANK;
@@ -3626,6 +4731,63 @@ test("serial-mode RCNT writes preserve pin states and clear reserved bits", () =
 	assert.equal(result & 0x3e00, 0);
 });
 
+test("general-purpose SIO models GPIO direction, pull-ups, edges, and save states", () => {
+	const sio = new SIO();
+	const io = new IO();
+	const irq = new IRQ();
+	const cpu = { cycles: 0, raiseIRQ() {} };
+	const core = {
+		cpu,
+		irq,
+		sio,
+		io,
+		INFO() {},
+		STUB(message) { throw new Error(message); },
+		WARN(message) { throw new Error(message); }
+	};
+	io.registers = new Uint16Array(0x200);
+	io.cpu = { irq, mmu: { adjustTimings() {} } };
+	io.core = core;
+	io.sio = sio;
+	sio.core = core;
+	sio.clear();
+	irq.cpu = cpu;
+	irq.core = core;
+	irq.io = io;
+	irq.enabledIRQs = 0;
+	irq.interruptFlags = 0;
+	irq.enable = false;
+	irq.timersEnabled = 0;
+	irq.dma = Array.from({ length: 4 }, () => ({ enable: false }));
+	io.registers[io.RCNT >> 1] = io.DEFAULT_RCNT;
+
+	io.store16(io.RCNT, 0x8010); // SC is an output held low; other lines float high.
+	assert.equal(io.loadU16(io.RCNT) & 0x000f, 0x000e);
+	io.store16(io.RCNT, 0x8011);
+	assert.equal(io.loadU16(io.RCNT) & 0x000f, 0x000f);
+	io.store16(io.RCNT, 0x8110); // Enable SI falling-edge IRQ while SI remains input.
+	sio.setGPIOInput(0x000b);
+	assert.equal(irq.interruptFlags & irq.MASK_SIO, irq.MASK_SIO);
+	assert.equal(io.loadU16(io.RCNT) & 0x000f, 0x000a);
+
+	irq.dismissIRQs(irq.MASK_SIO);
+	irq.enabledIRQs = irq.MASK_SIO;
+	irq.stopped = true;
+	sio.setGPIOInput(0x000f);
+	sio.setGPIOInput(0x000b);
+	assert.equal(irq.stopped, false, "SI falling edge can wake STOP through SIO IRQ");
+
+	const snapshot = sio.freeze();
+	const restored = new SIO();
+	restored.core = core;
+	restored.defrost(snapshot);
+	assert.equal(restored.gpioInput, 0x000b);
+	assert.equal(restored.readRCNT() & 0x0004, 0);
+	delete snapshot.gpioInput;
+	restored.defrost(snapshot);
+	assert.equal(restored.gpioInput, 0x000f, "older states default to pulled-high inputs");
+});
+
 test("SIO save states preserve an in-flight transfer deadline and send word", () => {
 	const sio = new SIO();
 	sio.core = {
@@ -3736,6 +4898,56 @@ test("normal 32-bit SIO transfers both data halves and external clock waits", ()
 	sio.setMode(sio.SIO_GPIO);
 	assert.equal(sio.normal.busy, false);
 	assert.equal(sio.nextEvent, 0);
+});
+
+test("JoyBus MMIO preserves idle data and implements status acknowledgements", () => {
+	const sio = new SIO();
+	const io = new IO();
+	const core = {
+		io,
+		INFO() {},
+		STUB(message) { throw new Error(message); },
+		WARN(message) { throw new Error(message); }
+	};
+	io.cpu = { mmu: { SIZE_IO: 0x200 } };
+	io.core = core;
+	io.sio = sio;
+	sio.core = core;
+	io.clear();
+
+	assert.equal(io.load32(io.JOY_RECV) >>> 0, 0xffffffff);
+	assert.equal(io.load32(io.JOY_TRANS) >>> 0, 0xffffffff);
+
+	io.store32(io.JOY_RECV, 0x56781234);
+	io.registers[io.JOYSTAT >> 1] |= 0x0008;
+	assert.equal(io.load32(io.JOY_RECV) >>> 0, 0x56781234);
+	assert.equal(io.loadU16(io.JOYSTAT) & 0x0008, 0);
+
+	io.store32(io.JOY_TRANS, 0x89abcdef);
+	assert.equal(io.load32(io.JOY_TRANS) >>> 0, 0x89abcdef);
+	assert.equal(io.loadU16(io.JOYSTAT) & 0x0002, 0x0002);
+
+	io.registers[io.JOYCNT >> 1] = 0x0047;
+	io.store16(io.JOYCNT, 0x0042);
+	assert.equal(io.loadU16(io.JOYCNT), 0x0045);
+	io.store16(io.JOYCNT, 0);
+	assert.equal(io.loadU16(io.JOYCNT), 0x0005);
+	io.registers[io.JOYCNT >> 1] = 0x0047;
+	io.store8(io.JOYCNT + 1, 0);
+	assert.equal(io.loadU16(io.JOYCNT), 0x0047);
+	io.store8(io.JOYCNT, 0x40);
+	assert.equal(io.loadU16(io.JOYCNT), 0x0047);
+	io.store8(io.JOYCNT, 0x02);
+	assert.equal(io.loadU16(io.JOYCNT), 0x0005);
+
+	io.registers[io.JOYSTAT >> 1] = 0x000a;
+	io.store16(io.JOYSTAT, 0x0030);
+	assert.equal(io.loadU16(io.JOYSTAT), 0x003a);
+
+	io.store16(io.RCNT, 0xc000);
+	io.store16(io.SIOCNT, 0xc000);
+	assert.equal(sio.mode, sio.SIO_JOYBUS);
+	assert.equal(io.loadU16(io.SIOCNT), 0xc000);
 });
 
 test("CpuSet and CpuFastSet honor all 21 count bits", () => {
@@ -4748,6 +5960,29 @@ test("timer-triggered FIFO DMA reschedules audio and video after advancing the C
 	assert.deepEqual(videoCycles, [10, 15]);
 	assert.equal(irq.audio.nextEvent, 20);
 	assert.ok(irq.nextEvent >= cpu.cycles);
+});
+
+test("timer FIFO DMA stalls still deliver completion IRQs crossed by the stall", () => {
+	const timer = timerState({
+		enable: true,
+		nextEvent: 100,
+		overflowInterval: 1000
+	});
+	const { irq, cpu } = timerHarness(
+		100,
+		[timer, timerState(), timerState(), timerState()],
+		{ enabled: true, enableChannelA: true, soundTimerA: 0, dmaA: 0 }
+	);
+	irq.audio.sampleFifoA = () => {
+		cpu.cycles += 10;
+	};
+	Object.assign(irq.dma[0], { doIrq: true, nextIRQ: 105 });
+
+	irq.updateTimers();
+
+	assert.equal(cpu.cycles, 110);
+	assert.equal(irq.dma[0].nextIRQ, 0);
+	assert.equal(irq.interruptFlags & irq.MASK_DMA0, irq.MASK_DMA0);
 });
 
 test("one-shot DMA completion IRQ survives its channel being disabled", () => {
@@ -5948,6 +7183,33 @@ test("KEYCNT implements OR/AND keypad interrupt conditions and reads back", () =
 	assert.equal(irq.interruptFlags & irq.MASK_KEYPAD, irq.MASK_KEYPAD);
 });
 
+test("KEYINPUT reads sampled pad state without polling in the CPU hot path", () => {
+	const { io, keypad } = keypadHarness();
+	let polls = 0;
+	const sampledInput = 0x03ff & ~(1 << keypad.A);
+	keypad.currentDown = sampledInput;
+	keypad.pollGamepads = () => { ++polls; };
+
+	assert.equal(io.loadU16(io.KEYINPUT), sampledInput);
+	assert.equal(io.loadU16(io.KEYINPUT), sampledInput);
+	assert.equal(polls, 0);
+});
+
+test("gamepad input is sampled once before each emulated frame", () => {
+	const events = [];
+	const gba = Object.create(GBA.prototype);
+	Object.assign(gba, {
+		keypad: { pollGamepads() { events.push("poll"); } },
+		mmu: { save: null, saveNeedsFlush() { return false; } },
+		step() { events.push("step"); },
+		seenSave: false,
+		audio: null
+	});
+
+	GBA.prototype.advanceFrame.call(gba);
+	assert.deepEqual(events, ["poll", "step"]);
+});
+
 test("signed byte reads from I/O return a sign-extended register byte", () => {
 	const mmu = new MMU();
 	const io = new IO();
@@ -5973,6 +7235,21 @@ test("Gamepad input supports browser button objects and disconnect cleanup", () 
 	keypad.gamepadDisconnectHandler({ gamepad: { id: "removed", index: 1 } });
 	assert.equal(keypad.gamepads.length, 1);
 	assert.equal(keypad.gamepads[0], connected);
+});
+
+test("cartridge sensors can read finite axes from connected standard gamepads", () => {
+	const keypad = new Keypad();
+	keypad.gamepads = [
+		{ mapping: "custom", axes: [1, 1, 1] },
+		{ mapping: "standard", axes: [-0.4, NaN, 0.75] },
+		{ connected: false, mapping: "standard", axes: [0.9, 0.9, 0.9] }
+	];
+	assert.equal(keypad.getGamepadAxis(0), -0.4);
+	assert.equal(keypad.getGamepadAxis(1), null);
+	assert.equal(keypad.getGamepadAxis(2), 0.75);
+	assert.equal(keypad.getGamepadAxis(-1), null);
+	assert.equal(keypad.getGamepadAxis(0.5), null);
+	assert.equal(keypad.getGamepadAxis(4), null);
 });
 
 test("standard gamepad left stick controls directions with a dead zone", () => {
@@ -6002,6 +7279,29 @@ test("standard gamepad left stick controls directions with a dead zone", () => {
 	gamepad.axes = [-0.3, 0.49];
 	keypad.gamepadHandler(gamepad);
 	assert.equal(keypad.currentDown, 0x03ff);
+});
+
+test("initial gamepad polling tolerates IO registers before the first reset", () => {
+	const irq = new IRQ();
+	irq.io = { KEYCNT: 0x132 };
+
+	assert.doesNotThrow(() => irq.keypadInputChanged(0x03ff, 0x03fe));
+});
+
+test("keypad input still raises an IRQ when KEYCNT becomes satisfied", () => {
+	const irq = new IRQ();
+	const registers = new Uint16Array(0x400);
+	irq.io = {
+		registers,
+		KEYCNT: 0x132,
+		IF: 0x202
+	};
+	registers[irq.io.KEYCNT >> 1] = 0x4001;
+
+	irq.keypadInputChanged(0x03ff, 0x03fe);
+
+	assert.equal(irq.interruptFlags, 1 << irq.IRQ_KEYPAD);
+	assert.equal(registers[irq.io.IF >> 1], 1 << irq.IRQ_KEYPAD);
 });
 
 test("standard gamepad button positions map to all ten GBA controls", () => {
@@ -6088,6 +7388,151 @@ test("incomplete and explicitly unmapped gamepads do not crash or press controls
 	assert.equal(keypad.currentDown, 0x03ff);
 	keypad.gamepadHandler({ mapping: "custom", buttons: [{ pressed: true }] });
 	assert.equal(keypad.currentDown, 0x03ff);
+});
+
+test("manual remapping enables only mapped custom-layout controls and persists until reset", () => {
+	const previousWindow = context.window;
+	const previousNavigator = context.navigator;
+	const values = {};
+	const buttons = Array.from({ length: 4 }, () => ({ pressed: false, value: 0 }));
+	const pad = {
+		id: "custom-layout-pad",
+		index: 0,
+		connected: true,
+		mapping: "",
+		buttons,
+		axes: []
+	};
+	context.window = {
+		localStorage: {
+			getItem(key) { return values[key] || null; },
+			setItem(key, value) { values[key] = value; }
+		}
+	};
+	context.navigator = { getGamepads() { return [pad]; } };
+
+	try {
+		const keypad = new Keypad();
+		keypad.gamepadHandler(pad);
+		assert.notEqual(keypad.currentDown & (1 << keypad.A), 0);
+
+		assert.equal(keypad.initGamepadRemap("A"), true);
+		keypad.pollGamepads();	// Prime capture so a button held before remapping is ignored.
+		buttons[2] = { pressed: true, value: 1 };
+		keypad.pollGamepads();
+		assert.equal(keypad.gamepadMappings.A.type, "button");
+		assert.equal(keypad.gamepadMappings.A.index, 2);
+		assert.equal(keypad.gamepadManualMapping, true);
+
+		buttons[2] = { pressed: false, value: 0 };
+		keypad.pollGamepads();
+		buttons[0] = { pressed: true, value: 1 };
+		buttons[2] = { pressed: true, value: 1 };
+		keypad.pollGamepads();
+		assert.equal(keypad.currentDown & (1 << keypad.A), 0);
+		assert.notEqual(keypad.currentDown & (1 << keypad.B), 0);
+
+		const stored = JSON.parse(values[keypad.mappingStorageKey]);
+		assert.equal(stored.gamepadManualMapping, true);
+		const restored = new Keypad();
+		assert.equal(restored.gamepadManualMapping, true);
+		restored.gamepadHandler(pad);
+		assert.equal(restored.currentDown & (1 << restored.A), 0);
+		assert.notEqual(restored.currentDown & (1 << restored.B), 0);
+
+		restored.resetInputMappings();
+		assert.equal(restored.gamepadManualMapping, false);
+		restored.gamepadHandler(pad);
+		assert.notEqual(restored.currentDown & (1 << restored.A), 0);
+	} finally {
+		if (previousWindow === undefined) {
+			delete context.window;
+		} else {
+			context.window = previousWindow;
+		}
+		if (previousNavigator === undefined) {
+			delete context.navigator;
+		} else {
+			context.navigator = previousNavigator;
+		}
+	}
+});
+
+test("older saved gamepad remaps enable only the bindings that differ from defaults", () => {
+	const previousWindow = context.window;
+	const values = {};
+	context.window = {
+		localStorage: {
+			getItem(key) { return values[key] || null; },
+			setItem(key, value) { values[key] = value; }
+		}
+	};
+
+	try {
+		const defaults = new Keypad().gamepadMappings;
+		const legacyMappings = JSON.parse(JSON.stringify(defaults));
+		legacyMappings.A = { type: "button", index: 3 };
+		values["gbajs2.inputMappings"] = JSON.stringify({ gamepad: legacyMappings });
+		const keypad = new Keypad();
+		const pad = {
+			mapping: "",
+			connected: true,
+			buttons: [
+				{ pressed: true, value: 1 },
+				{ pressed: false, value: 0 },
+				{ pressed: false, value: 0 },
+				{ pressed: true, value: 1 }
+			]
+		};
+		keypad.gamepadHandler(pad);
+		assert.equal(keypad.gamepadManualMappings.A, true);
+		assert.equal(keypad.gamepadManualMappings.B, undefined);
+		assert.equal(keypad.currentDown & (1 << keypad.A), 0);
+		assert.notEqual(keypad.currentDown & (1 << keypad.B), 0);
+	} finally {
+		if (previousWindow === undefined) {
+			delete context.window;
+		} else {
+			context.window = previousWindow;
+		}
+	}
+});
+
+test("gamepad status reports connection changes without repeating every poll", () => {
+	const previousNavigator = context.navigator;
+	const keypad = new Keypad();
+	const reportedCounts = [];
+	let pads = [null];
+	const pad = {
+		id: "test pad",
+		index: 0,
+		mapping: "standard",
+		connected: true,
+		buttons: []
+	};
+	context.navigator = { getGamepads() { return pads; } };
+	keypad.onGamepadChange = (count) => reportedCounts.push(count);
+
+	try {
+		keypad.pollGamepads();
+		assert.deepEqual(reportedCounts, [0]);
+
+		pads = [pad];
+		keypad.pollGamepads();
+		keypad.pollGamepads();
+		assert.deepEqual(reportedCounts, [0, 1]);
+
+		pad.connected = false;
+		pads = [null];
+		keypad.pollGamepads();
+		assert.deepEqual(reportedCounts, [0, 1, 0]);
+	} finally {
+		if (previousNavigator === undefined) {
+			delete context.navigator;
+		} else {
+			context.navigator = previousNavigator;
+		}
+	}
 });
 
 test("keyboard mapping captures keydown only, updates input, and persists", () => {
@@ -7237,6 +8682,50 @@ test("plain background pixel fast path preserves compositor ordering", () => {
 	}
 });
 
+test("software renderer packed-pixel fast path preserves RGBA byte order and alpha", () => {
+	const renderer = new Renderer();
+	renderer.clear({ SIZE_VRAM: 0x18000, SIZE_OAM: 0x400 });
+	const data = new Uint8ClampedArray(240 * 160 * 4);
+	renderer.setBacking({ data });
+	renderer.vcount = 0;
+	renderer.scanline.stencil.fill(renderer.WRITTEN_MASK);
+	renderer.scanline.color.fill(0x7c1f);
+	renderer.scanline.color[1] = 0x03e0;
+	renderer.scanline.stencil[2] = 0;
+	renderer.palette.store16(0, 0x001f);
+
+	renderer.finishScanline(renderer.scanline);
+
+	assert.deepEqual(Array.from(data.subarray(0, 12)), [
+		248, 0, 248, 255,
+		0, 248, 0, 255,
+		248, 0, 0, 255
+	]);
+});
+
+test("scanline preparation fills stencil and unadjusted-color buffers", () => {
+	const renderer = new Renderer();
+	renderer.clear({ SIZE_VRAM: 0x18000, SIZE_OAM: 0x400 });
+	renderer.palette.store16(0, 0x1234);
+	renderer.target2[renderer.LAYER_BACKDROP] = renderer.TARGET2_MASK;
+	renderer.scanline.stencil.fill(0);
+	renderer.scanline.unadjustedColor.fill(0);
+	const backdropColor = renderer.palette.colors[0][0];
+
+	renderer.prepareScanline(renderer.scanline);
+
+	assert.ok(
+		renderer.scanline.stencil.every(
+			(value) => value === renderer.TARGET2_MASK
+		)
+	);
+	assert.ok(
+		renderer.scanline.unadjustedColor.every(
+			(value) => value === backdropColor
+		)
+	);
+});
+
 test("window selection gives WIN0, then WIN1, OBJWIN, and outside priority", () => {
 	const renderer = new Renderer();
 	Object.assign(renderer, {
@@ -8311,6 +9800,41 @@ test("semi-transparent OBJ blending suppresses brightness on both targets", () =
 	assert.equal(renderer.scanline.color[0], 0x0017);
 });
 
+test("palette alpha mix fixed-point path matches all GBA coefficient and channel pairs", () => {
+	const palette = new Palette();
+	for (let a = 0; a <= 16; ++a) {
+		for (let b = 0; b <= 16; ++b) {
+			for (let top = 0; top <= 31; ++top) {
+				for (let bottom = 0; bottom <= 31; ++bottom) {
+					const topColor = top | (top << 5) | (top << 10);
+					const bottomColor = bottom | (bottom << 5) | (bottom << 10);
+					const channel = Math.min(
+						Math.floor((a * top + b * bottom) / 16),
+						31
+					);
+					const expected = channel | (channel << 5) | (channel << 10);
+					assert.equal(
+						palette.mix(a / 16, topColor, b / 16, bottomColor),
+						expected
+					);
+				}
+			}
+		}
+	}
+
+	const topColor = 0x6B5A;
+	const bottomColor = 0x2D13;
+	const channel = (color, shift) => (color >> shift) & 0x1F;
+	const expected = [0, 5, 10].reduce((result, shift) => {
+		const mixed = Math.min(
+			0.3 * channel(topColor, shift) + 0.7 * channel(bottomColor, shift),
+			31
+		);
+		return result | (mixed << shift);
+	}, 0);
+	assert.equal(palette.mix(0.3, topColor, 0.7, bottomColor), expected);
+});
+
 test("semi-transparent OBJ alpha blends against the backdrop second target", () => {
 	for (const mode of [0, 1, 2, 3]) {
 		const renderer = new Renderer();
@@ -8824,6 +10348,32 @@ test("OBJ scanline cycle limits also cover OBJ-window sprites", () => {
 
 	renderer.drawScanline(0);
 	assert.equal(renderer.scanline.stencil[0] & renderer.OBJWIN_MASK, 0);
+});
+
+test("OBJ attributes and affine matrices are not resynchronized without OAM writes", () => {
+	const renderer = new Renderer();
+	renderer.clear({ SIZE_VRAM: 0x18000, SIZE_OAM: 0x400 });
+	let matrixReads = 0;
+	let affineA = renderer.oam.scalerot[0].a;
+	Object.defineProperty(renderer.oam.scalerot[0], "a", {
+		configurable: true,
+		get() {
+			++matrixReads;
+			return affineA;
+		},
+		set(value) {
+			affineA = value;
+		}
+	});
+
+	renderer.stageObjOam();
+	assert.equal(matrixReads, 0);
+	assert.equal(renderer.objOam.objs[0].disable, 1);
+
+	renderer.oam.store16(0, 0x0200);
+	renderer.stageObjOam();
+	assert.ok(matrixReads > 0);
+	assert.equal(renderer.objOam.objs[0].disable, 0x0200);
 });
 
 test("OBJ attribute changes take one scanline to reach the renderer", () => {
@@ -9344,6 +10894,201 @@ test("GPIO readback keeps direction and control registers independent", () => {
 	assert.equal(rom.view.getUint16(0xc6, true), 7);
 	gpio.store16(0xc6, 1);
 	assert.equal(rom.view.getUint16(0xc6, true), 1);
+});
+
+function makeCartridgeGPIO(code, core = {}) {
+	const rom = {
+		view: new DataView(new ArrayBuffer(0x100)),
+		mmu: { cart: { code } }
+	};
+	return { gpio: new GPIO(core, rom), rom };
+}
+
+function readGyroStream(axis, keypadOverrides = {}) {
+	const keypad = {
+		LEFT: 5,
+		RIGHT: 4,
+		currentDown: 0x03ff,
+		getGamepadAxis(index) {
+			return index === 2 ? axis : null;
+		},
+		...keypadOverrides
+	};
+	const { gpio, rom } = makeCartridgeGPIO("RZWE", { keypad });
+	gpio.store16(0xc6, 0x0b); // Start, clock, and rumble outputs; data input.
+	gpio.store16(0xc8, 1);
+	gpio.store16(0xc4, 3); // Start conversion with the serial clock high.
+	gpio.store16(0xc4, 2); // Lower start while keeping the clock high.
+	const bits = [];
+	for (let i = 0; i < 16; ++i) {
+		bits.push((rom.view.getUint16(0xc4, true) >> 2) & 1);
+		gpio.store16(0xc4, 0);
+		gpio.store16(0xc4, 2);
+	}
+	return bits;
+}
+
+test("GPIO selects known WarioWare, Drill Dozer, Goodboy Galaxy, and Boktai peripherals", () => {
+	for (const code of ["RZWJ", "RZWE", "RZWP"]) {
+		assert.ok(makeCartridgeGPIO(code).gpio.device instanceof WarioGPIO, code);
+	}
+	for (const code of ["V49J", "V49E", "V49P", "2GBP"]) {
+		assert.ok(
+			makeCartridgeGPIO(code).gpio.device instanceof CartridgeRumble,
+			code
+		);
+	}
+	for (const code of ["U3IJ", "U3IE", "U3IP", "U32J", "U32E", "U32P", "U33J"]) {
+		const gpio = makeCartridgeGPIO(code).gpio;
+		assert.ok(gpio.device instanceof BoktaiGPIO, code);
+		assert.ok(gpio.device.rtc instanceof RTC, code);
+		assert.ok(gpio.device.lightSensor instanceof LightSensor, code);
+	}
+	assert.ok(makeCartridgeGPIO("TEST").gpio.device instanceof RTC);
+});
+
+test("Boktai light sensor counts clock edges using the selected light level", () => {
+	const outputs = [];
+	const sensor = new LightSensor({ outputPins: (pins) => outputs.push(pins) }, 100);
+	sensor.setPins(2); // Reset and sample the brightest configured light level.
+	sensor.setPins(0);
+	for (let i = 0; i < 4; ++i) {
+		sensor.setPins(1);
+		sensor.setPins(0);
+	}
+	assert.equal(outputs.at(-1) & 8, 0, "four pulses are below the threshold");
+	sensor.setPins(1);
+	assert.equal(outputs.at(-1) & 8, 8, "the fifth pulse reaches the threshold");
+
+	sensor.setLightLevel(0);
+	sensor.setPins(2);
+	sensor.setPins(0);
+	for (let i = 0; i < 5; ++i) {
+		sensor.setPins(1);
+		sensor.setPins(0);
+	}
+	assert.equal(outputs.at(-1) & 8, 0, "no simulated light keeps the threshold at 0xFF");
+});
+
+test("Goodboy Galaxy product code selects its SRAM save hardware", () => {
+	const mmu = saveMemoryMmu("", "2GBP");
+	assert.equal(mmu.cart.saveType, "SRAM_V");
+	assert.equal(mmu.save.buffer.byteLength, mmu.SIZE_CART_SRAM);
+	assert.equal(
+		mmu.memory[mmu.REGION_CART_SRAM_MIRROR],
+		mmu.memory[mmu.REGION_CART_SRAM]
+	);
+});
+
+test("WarioWare GPIO returns four dummy bits followed by a 12-bit gyro sample", () => {
+	const bits = readGyroStream(1);
+	const sample = 0x9e3;
+	const expected = [0, 0, 0, 0];
+	for (let bit = 11; bit >= 0; --bit) {
+		expected.push((sample >> bit) & 1);
+	}
+	assert.deepEqual(bits, expected);
+	assert.deepEqual(readGyroStream(-1).slice(4), Array.from(
+		{ length: 12 },
+		(_, index) => (0x354 >> (11 - index)) & 1
+	));
+});
+
+test("WarioWare gyro uses the neutral sample and D-pad fallback", () => {
+	assert.deepEqual(readGyroStream(0), [
+		0, 0, 0, 0,
+		...Array.from({ length: 12 }, (_, index) => (0x6c0 >> (11 - index)) & 1)
+	]);
+	const rightPressed = 0x03ff & ~(1 << 4);
+	const bits = readGyroStream(0, { currentDown: rightPressed });
+	assert.equal(bits.slice(4).join(""), (0x9e3).toString(2).padStart(12, "0"));
+});
+
+test("GPIO rumble requires an output pin and resets safely when released", async () => {
+	const calls = [];
+	const actuator = {
+		playEffect(type, options) {
+			calls.push([type, options]);
+			return Promise.resolve("complete");
+		},
+		reset() {
+			calls.push(["reset"]);
+			return Promise.resolve("complete");
+		}
+	};
+	const { gpio } = makeCartridgeGPIO("V49E", {
+		keypad: { gamepads: [{ connected: true, vibrationActuator: actuator }] }
+	});
+	gpio.store16(0xc4, 8);
+	assert.equal(calls.length, 0, "input pins must not trigger rumble");
+	gpio.store16(0xc6, 8);
+	gpio.store16(0xc4, 8);
+	gpio.store16(0xc4, 8);
+	assert.equal(calls.length, 1, "held rumble is throttled");
+	assert.equal(calls[0][0], "dual-rumble");
+	gpio.store16(0xc4, 0);
+	assert.equal(calls.at(-1)[0], "reset");
+	await Promise.resolve();
+});
+
+test("GPIO reset contains unsupported rumble actuator failures", () => {
+	let attempts = 0;
+	const { gpio } = makeCartridgeGPIO("RZWJ", {
+		keypad: {
+			gamepads: [{
+				connected: true,
+				vibrationActuator: {
+					playEffect() {
+						++attempts;
+						throw new Error("unsupported");
+					}
+				}
+			}]
+		}
+	});
+	gpio.store16(0xc6, 8);
+	assert.doesNotThrow(() => gpio.store16(0xc4, 8));
+	assert.doesNotThrow(() => gpio.dispose());
+	assert.equal(attempts, 1);
+});
+
+test("MMU clear disposes the previous cartridge peripheral", () => {
+	const mmu = saveMemoryMmu("SRAM_V");
+	const oldCart = mmu.memory[mmu.REGION_CART0];
+	let disposed = false;
+	oldCart.gpio = { dispose() { disposed = true; } };
+	mmu.clear();
+	assert.equal(disposed, true);
+});
+
+test("tilt cartridge commands sample the gamepad without touching save storage", () => {
+	const keypad = {
+		getGamepadAxis(index) {
+			return index === 0 ? 1 : index === 1 ? -1 : null;
+		}
+	};
+	const mmu = saveMemoryMmu("EEPROM_V", "KYGE", keypad);
+	assert.ok(mmu.cart.tiltSensor instanceof TiltSensor);
+	assert.equal(mmu.loadU8(0x0e008200), 0xa0);
+	assert.equal(mmu.loadU8(0x0e008300), 0x83);
+	const saveWritePending = mmu.save.writePending;
+
+	mmu.store8(0x0e008000, 0x55);
+	mmu.store8(0x0e008100, 0xaa);
+
+	assert.equal(mmu.loadU8(0x0e008200), 0x80);
+	assert.equal(mmu.loadU8(0x0e008300), 0x84);
+	assert.equal(mmu.loadU8(0x0e008400), 0xc0);
+	assert.equal(mmu.loadU8(0x0e008500), 0x02);
+	assert.equal(mmu.save.writePending, saveWritePending);
+});
+
+test("tilt sensor activation is restricted to known product codes", () => {
+	const recognized = saveMemoryMmu("EEPROM_V", "KHPJ");
+	assert.ok(recognized.cart.tiltSensor instanceof TiltSensor);
+	const ordinary = saveMemoryMmu("SRAM_V", "TEST");
+	ordinary.store8(0x0e008000, 0x55);
+	assert.equal(ordinary.loadU8(0x0e000000), 0x55);
 });
 
 test("RTC encodes two-digit years and Sunday-based weekday numbers", () => {

@@ -11,6 +11,10 @@ class GameBoyAdvance {
 		this.logLevel = this.LOG_ERROR | this.LOG_WARN;
 
 		this.rom = null;
+		this.saveRomIdentity = null;
+		this.saveRomIdentityReady = null;
+		this.savedataSource = null;
+		this.savedataReady = Promise.resolve(false);
 
 		this.cpu = new ARMCore();
 		this.mmu = new GameBoyAdvanceMMU();
@@ -69,6 +73,11 @@ class GameBoyAdvance {
 		this.nextFrameDeadline = 0;
 
 		var self = this;
+		if (window.addEventListener) {
+			window.addEventListener("pagehide", function () {
+				self.flushPendingSavedata();
+			});
+		}
 		window.queueFrame = function (f) {
 			var now =
 				window.performance &&
@@ -137,7 +146,11 @@ class GameBoyAdvance {
 		if (!this.rom) {
 			return false;
 		}
-		this.retrieveSavedata();
+		var savedataResult = this.retrieveSavedata();
+		this.savedataReady =
+			savedataResult && typeof savedataResult.then == "function"
+				? savedataResult
+				: Promise.resolve(savedataResult);
 		return true;
 	}
 	hasRom() {
@@ -167,7 +180,20 @@ class GameBoyAdvance {
 			return;
 		}
 		reader.onload = function (e) {
-			finish(self.setRom(e.target.result));
+			var loaded = self.setRom(e.target.result);
+			if (!loaded) {
+				finish(false);
+				return;
+			}
+			var savedataReady = self.savedataReady;
+			if (!savedataReady || typeof savedataReady.then != "function") {
+				finish(true);
+				return;
+			}
+			Promise.resolve(savedataReady).then(
+				function () { finish(true); },
+				function () { finish(true); }
+			);
 		};
 		reader.onerror = function () {
 			finish(false);
@@ -185,6 +211,10 @@ class GameBoyAdvance {
 		// Reset replaces the CPU and video state, so invalidate any queued run
 		// callbacks before clearing the old cartridge and its pending writes.
 		this.pause();
+		this.saveRomIdentity = null;
+		this.saveRomIdentityReady = null;
+		this.savedataSource = null;
+		this.savedataReady = Promise.resolve(false);
 
 		this.mmu.clear();
 		this.io.clear();
@@ -206,8 +236,14 @@ class GameBoyAdvance {
 		this.cpu.resetCPU(0);
 	}
 	step() {
-		while (this.doStep()) {
+		while (!(this.irq && this.irq.stopped) && this.doStep()) {
 			this.cpu.step();
+		}
+		// A STOP write can end a frame before waitFrame consumes the frame
+		// callback. Do not let that stale marker shorten the first frame after
+		// the keypad wakes the system.
+		if (this.irq && this.irq.stopped) {
+			this.seenFrame = false;
 		}
 	}
 	waitFrame() {
@@ -224,21 +260,33 @@ class GameBoyAdvance {
 			clearTimeout(this.queue);
 			this.queue = null;
 		}
+		this.flushPendingSavedata();
+	}
+	flushPendingSavedata() {
 		// Save writes are normally persisted one frame after the cartridge has
-		// gone idle. Pausing or resetting during that grace frame must not leave
-		// the newest game progress only in memory.
+		// gone idle. Pausing, resetting, or closing the page during that grace
+		// period must not leave the newest game progress only in memory.
 		if (
-			this.mmu.save &&
-			(this.seenSave || this.mmu.saveNeedsFlush())
+			!this.mmu.save ||
+			(!this.seenSave && !this.mmu.saveNeedsFlush())
 		) {
-			this.storeSavedata();
-			this.mmu.flushSave();
-			this.seenSave = false;
+			return false;
 		}
+		var stored = this.storeSavedata();
+		this.mmu.flushSave();
+		this.seenSave = false;
+		return stored;
 	}
 	advanceFrame() {
+		if (
+			this.keypad &&
+			typeof this.keypad.pollGamepads == "function"
+		) {
+			this.keypad.pollGamepads();
+		}
 		this.step();
 		if (
+			!(this.irq && this.irq.stopped) &&
 			this.audio &&
 			typeof this.audio.flushWorkletSamples == "function"
 		) {
@@ -276,7 +324,13 @@ class GameBoyAdvance {
 		var timer = 0;
 		var frames = 0;
 		var runFunc;
-		var start = Date.now();
+		var fpsNow = function () {
+			if (window.performance && typeof window.performance.now == "function") {
+				return window.performance.now();
+			}
+			return Date.now();
+		};
+		var start;
 		var rendererHasPendingFrame = function () {
 			var renderPath = self.video && self.video.renderPath;
 			return !!(
@@ -294,9 +348,10 @@ class GameBoyAdvance {
 				self.queue = window.setTimeout(runFunc, 1);
 			}
 		};
-		this.audio.pause(false);
+		this.audio.pause(!!(this.irq && this.irq.stopped));
 
 		if (this.reportFPS) {
+			start = fpsNow();
 			runFunc = function () {
 				try {
 					if (!runIsActive()) {
@@ -306,13 +361,20 @@ class GameBoyAdvance {
 						waitForRenderer();
 						return;
 					}
-					timer += Date.now() - start;
+					var elapsed = fpsNow() - start;
+					if (elapsed > 0 && isFinite(elapsed)) {
+						timer += elapsed;
+					}
 					queueFrame(runFunc);
-					start = Date.now();
+					start = fpsNow();
 					self.advanceFrame();
 					++frames;
 					if (frames == 60) {
-						self.reportFPS((frames * 1000) / timer);
+						self.reportFPS(
+							timer > 0 && isFinite(timer)
+								? (frames * 1000) / timer
+								: 0
+						);
 						frames = 0;
 						timer = 0;
 					}
@@ -364,21 +426,26 @@ class GameBoyAdvance {
 				return;
 			}
 			reader.onload = function (e) {
-				if (
-					targetMMU &&
-					(self.mmu !== targetMMU || self.mmu.cart !== targetCart)
-				) {
-					self.WARN("Could not load savedata: the cartridge changed while reading");
-					resolve(false);
-					return;
-				}
-				try {
-					self.setSavedata(e.target.result);
-					resolve(true);
-				} catch (error) {
+				Promise.resolve(self.savedataReady).then(function () {
+					if (
+						targetMMU &&
+						(self.mmu !== targetMMU || self.mmu.cart !== targetCart)
+					) {
+						self.WARN("Could not load savedata: the cartridge changed while reading");
+						resolve(false);
+						return;
+					}
+					try {
+						self.setSavedata(e.target.result);
+						resolve(true);
+					} catch (error) {
+						self.WARN("Could not load savedata! " + error);
+						resolve(false);
+					}
+				}, function (error) {
 					self.WARN("Could not load savedata! " + error);
 					resolve(false);
-				}
+				});
 			};
 			reader.onerror = function () {
 				self.WARN("Could not read savedata file");
@@ -541,24 +608,133 @@ class GameBoyAdvance {
 	}
 	storeSavedata() {
 		var sram = this.mmu.save;
-		if (!sram || !this.mmu.cart) {
-			return;
+		var cart = this.mmu.cart;
+		if (!sram || !cart) {
+			return false;
 		}
 		try {
-			var storage = window.localStorage;
-			storage[this.SYS_ID + "." + this.mmu.cart.code] = this.encodeBase64(
-				this.getSavedataView()
+			var saveView = this.getSavedataView();
+			var saveBytes = new Uint8Array(
+				new Uint8Array(
+					saveView.buffer,
+					saveView.byteOffset,
+					saveView.byteLength
+				)
 			);
+			var storage = this.savedataStorage;
+			var self = this;
+			var notifyStored = function (identity) {
+				if (typeof self.onSavedataStored == "function") {
+					try {
+						self.onSavedataStored(cart.code, identity || null);
+					} catch (error) {
+						// UI refresh failures must not turn a successful save into an error.
+					}
+				}
+			};
+			if (storage && typeof storage.writeForRom == "function") {
+				if (this.saveRomIdentity) {
+					storage.writeForRom(cart.code, this.saveRomIdentity, saveBytes);
+					this.savedataSource = "rom";
+					notifyStored(this.saveRomIdentity);
+				} else if (this.saveRomIdentityReady) {
+					var identityReady = this.saveRomIdentityReady;
+					identityReady.then(function (identity) {
+						if (!identity) {
+							return;
+						}
+						storage.writeForRom(cart.code, identity, saveBytes);
+						if (self.mmu && self.mmu.cart === cart && self.saveRomIdentity === identity) {
+							self.savedataSource = "rom";
+						}
+						notifyStored(identity);
+					}).catch(function (error) {
+						self.WARN("Could not store savedata! " + error);
+					});
+				} else {
+					throw new Error("ROM identity is not ready for battery save storage");
+				}
+			} else if (storage && typeof storage.write == "function") {
+				storage.write(cart.code, saveBytes);
+				notifyStored(null);
+			} else {
+				var localStorage = window.localStorage;
+				localStorage[this.SYS_ID + "." + cart.code] = this.encodeBase64(
+					saveView
+				);
+				notifyStored(null);
+			}
+			return true;
 		} catch (e) {
 			this.WARN("Could not store savedata! " + e);
+			return false;
 		}
 	}
 	retrieveSavedata() {
+		var cart = this.mmu && this.mmu.cart;
+		var stateSlots = typeof GameBoyAdvanceStateSlots != "undefined"
+			? GameBoyAdvanceStateSlots
+			: null;
+		if (
+			cart &&
+			this.savedataStorage &&
+			typeof this.savedataStorage.readForRom == "function" &&
+			stateSlots &&
+			typeof stateSlots.identifyRom == "function"
+		) {
+			var self = this;
+			var targetMMU = this.mmu;
+			var identityReady = Promise.resolve().then(function () {
+				return stateSlots.identifyRom(cart);
+			}).then(
+				function (identity) {
+					if (self.mmu === targetMMU && targetMMU.cart === cart) {
+						self.saveRomIdentity = identity;
+					}
+					return identity;
+				},
+				function (error) {
+					self.WARN("Could not identify ROM for battery save storage! " + error);
+					return null;
+				}
+			);
+			this.saveRomIdentityReady = identityReady;
+			return identityReady.then(function (identity) {
+				if (!identity || self.mmu !== targetMMU || targetMMU.cart !== cart) {
+					return false;
+				}
+				try {
+					var match = self.savedataStorage.readForRom(cart.code, identity);
+					if (!match || !match.data) {
+						return false;
+					}
+					self.setSavedata(match.data);
+					self.savedataSource = match.legacy ? "legacy" : "rom";
+					return true;
+				} catch (error) {
+					self.WARN("Could not retrieve savedata! " + error);
+					return false;
+				}
+			});
+		}
 		try {
-			var storage = window.localStorage;
-			var data = storage[this.SYS_ID + "." + this.mmu.cart.code];
+			var data;
+			if (
+				this.savedataStorage &&
+				typeof this.savedataStorage.read == "function"
+			) {
+				data = this.savedataStorage.read(cart.code);
+			} else {
+				var storage = window.localStorage;
+				data = storage[this.SYS_ID + "." + cart.code];
+			}
 			if (data) {
-				this.decodeSavedata(data);
+				if (typeof data == "string") {
+					this.decodeSavedata(data);
+				} else {
+					this.setSavedata(data);
+				}
+				this.savedataSource = "legacy";
 				return true;
 			}
 		} catch (e) {
@@ -588,6 +764,11 @@ class GameBoyAdvance {
 			frost.audio,
 			this.io.registers[this.io.SOUNDBIAS >> 1]
 		);
+		if (this.irq && this.irq.stopped) {
+			this.audio.pause(true);
+		} else if (this.running && !this.paused) {
+			this.audio.pause(false);
+		}
 		this.irq.pollNextEvent();
 	}
 	log(level, message) {}

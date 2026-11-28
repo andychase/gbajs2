@@ -123,16 +123,154 @@ a:visited {
 	z-index: 2;
 }
 
-#screen:fullscreen,
-#screen:-webkit-full-screen {
+#console:fullscreen {
 	position: fixed;
-	top: 50%;
-	left: 50%;
-	width: min(100vw, 150vh);
-	height: min(66.6667vw, 100vh);
-	transform: translate(-50%, -50%);
+	top: 0;
+	left: 0;
+	width: 100vw;
+	height: 100vh;
+	max-width: none;
+	aspect-ratio: auto;
 	margin: 0;
 	background: #000;
+}
+
+#console:-webkit-full-screen {
+	position: fixed;
+	top: 0;
+	left: 0;
+	width: 100vw;
+	height: 100vh;
+	max-width: none;
+	aspect-ratio: auto;
+	margin: 0;
+	background: #000;
+}
+
+#console:-moz-full-screen {
+	position: fixed;
+	top: 0;
+	left: 0;
+	width: 100vw;
+	height: 100vh;
+	max-width: none;
+	aspect-ratio: auto;
+	margin: 0;
+	background: #000;
+}
+
+#console:-ms-fullscreen {
+	position: fixed;
+	top: 0;
+	left: 0;
+	width: 100vw;
+	height: 100vh;
+	max-width: none;
+	aspect-ratio: auto;
+	margin: 0;
+	background: #000;
+}
+
+#console:fullscreen #screen,
+#console:fullscreen #crash {
+	position: absolute;
+	top: 0;
+	left: 0;
+	width: 100%;
+	height: 100%;
+	object-fit: contain;
+	object-position: center;
+	margin: 0;
+	background: #000;
+}
+
+#console:-webkit-full-screen #screen,
+#console:-webkit-full-screen #crash {
+	position: absolute;
+	top: 0;
+	left: 0;
+	width: 100%;
+	height: 100%;
+	object-fit: contain;
+	object-position: center;
+	margin: 0;
+	background: #000;
+}
+
+#console:-moz-full-screen #screen,
+#console:-moz-full-screen #crash {
+	position: absolute;
+	top: 0;
+	left: 0;
+	width: 100%;
+	height: 100%;
+	object-fit: contain;
+	object-position: center;
+	margin: 0;
+	background: #000;
+}
+
+#console:-ms-fullscreen #screen,
+#console:-ms-fullscreen #crash {
+	position: absolute;
+	top: 0;
+	left: 0;
+	width: 100%;
+	height: 100%;
+	object-fit: contain;
+	object-position: center;
+	margin: 0;
+	background: #000;
+}
+
+.fullscreen-exit {
+	display: none;
+	position: absolute;
+	top: 12px;
+	top: max(12px, env(safe-area-inset-top));
+	right: 12px;
+	right: max(12px, env(safe-area-inset-right));
+	z-index: 4;
+	min-height: 40px;
+	padding: 8px 14px;
+	border: 1px solid rgba(255, 255, 255, 0.25);
+	border-radius: 9px;
+	background: rgba(34, 29, 44, 0.88);
+	color: #fff;
+	cursor: pointer;
+}
+
+#console:fullscreen .fullscreen-exit {
+	display: block;
+}
+
+#console:-webkit-full-screen .fullscreen-exit {
+	display: block;
+}
+
+#console:-moz-full-screen .fullscreen-exit {
+	display: block;
+}
+
+#console:-ms-fullscreen .fullscreen-exit {
+	display: block;
+}
+
+.fullscreen-exit:focus-visible {
+	outline: 2px solid #d6b8ff;
+	outline-offset: 2px;
+}
+
+.fullscreen-status {
+	position: absolute;
+	bottom: 12px;
+	bottom: max(12px, env(safe-area-inset-bottom));
+	left: 50%;
+	z-index: 4;
+	width: max-content;
+	max-width: calc(100% - 24px);
+	transform: translateX(-50%);
+	text-align: center;
 }
 
 .panel {
@@ -185,6 +323,182 @@ a:visited {
 #ingame {
 	display: grid;
 	gap: 12px;
+}
+
+.cartridge-peripheral-controls {
+	padding: 10px 12px;
+	border: 1px solid rgba(224, 202, 255, 0.16);
+	border-radius: 9px;
+	background: rgba(24, 20, 33, 0.72);
+}
+
+.cartridge-peripheral-controls label {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 12px;
+	color: #e9dcf7;
+	font-size: 13px;
+	font-weight: 700;
+}
+
+#controls #boktai-light-level {
+	width: 100%;
+	margin: 10px 0 2px;
+}
+
+.cartridge-peripheral-controls p {
+	margin: 4px 0 0;
+	color: #b8afc5;
+	font-size: 11px;
+	line-height: 1.4;
+}
+
+.state-slot-panel {
+	padding: 12px;
+	border: 1px solid rgba(224, 202, 255, 0.16);
+	border-radius: 9px;
+	background: rgba(24, 20, 33, 0.72);
+}
+
+.battery-save-panel {
+	padding: 12px;
+	border: 1px solid rgba(224, 202, 255, 0.16);
+	border-radius: 9px;
+	background: rgba(24, 20, 33, 0.72);
+}
+
+.state-slot-panel summary,
+.battery-save-panel summary {
+	color: #e9dcf7;
+	cursor: pointer;
+	font-size: 14px;
+	font-weight: 700;
+}
+
+.state-slot-help {
+	margin: 10px 0;
+	color: #b8afc5;
+	font-size: 12px;
+	font-weight: 400;
+}
+
+.state-slot-controls {
+	display: grid;
+	grid-template-columns: auto minmax(58px, 1fr) repeat(2, minmax(0, 1fr));
+	gap: 7px;
+	align-items: center;
+}
+
+.state-slot-controls > label {
+	color: #c9bfd5;
+	font-size: 12px;
+}
+
+#controls .state-slot-controls select {
+	min-height: 38px;
+	padding: 6px 8px;
+	border: 1px solid rgba(224, 202, 255, 0.2);
+	border-radius: 8px;
+	background: #292332;
+	color: #f5f1fb;
+}
+
+#controls button:disabled,
+#controls select:disabled {
+	cursor: wait;
+	opacity: 0.6;
+}
+
+#state-slot-status {
+	margin: 9px 0 0;
+	font-size: 12px;
+	font-weight: 400;
+}
+
+#state-slot-download-link {
+	display: inline-block;
+	margin-top: 7px;
+	font-size: 12px;
+}
+
+.battery-save-list {
+	display: grid;
+	gap: 7px;
+	margin: 9px 0 0;
+	padding: 0;
+	list-style: none;
+}
+
+.iodine-save-import-tools {
+	display: grid;
+	gap: 8px;
+	margin: 10px 0;
+	padding: 10px;
+	border: 1px solid rgba(224, 202, 255, 0.1);
+	border-radius: 8px;
+	background: rgba(13, 11, 18, 0.35);
+}
+
+.iodine-save-import-tools .status-message {
+	margin: 0;
+}
+
+.iodine-save-import-selection {
+	display: grid;
+	grid-template-columns: auto minmax(0, 1fr) auto;
+	gap: 8px;
+	align-items: center;
+}
+
+.iodine-save-import-selection label {
+	color: #c9bfd5;
+	font-size: 12px;
+}
+
+#controls .iodine-save-import-selection select {
+	min-height: 38px;
+	min-width: 0;
+	padding: 6px 8px;
+	border: 1px solid rgba(224, 202, 255, 0.2);
+	border-radius: 8px;
+	background: #292332;
+	color: #f5f1fb;
+}
+
+.battery-save-list li {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+	min-width: 0;
+	padding: 7px 0;
+	border-top: 1px solid rgba(224, 202, 255, 0.1);
+}
+
+.battery-save-description {
+	min-width: 0;
+	color: #d9d0e3;
+	font-size: 12px;
+	overflow-wrap: anywhere;
+}
+
+.battery-save-actions {
+	display: flex;
+	flex: 0 0 auto;
+	gap: 6px;
+}
+
+#controls .battery-save-actions button {
+	min-height: 32px;
+	padding: 5px 9px;
+	font-size: 12px;
+}
+
+@media (max-width: 560px) {
+	.iodine-save-import-selection {
+		grid-template-columns: minmax(0, 1fr);
+	}
 }
 
 #controls button,

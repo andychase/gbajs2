@@ -1,0 +1,366 @@
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const crypto = require("node:crypto");
+const os = require("node:os");
+const path = require("node:path");
+const v8 = require("node:v8");
+const { spawnSync } = require("node:child_process");
+const test = require("node:test");
+
+const {
+	makeInputSchedule,
+	normalizeCheckpointState,
+	runHeadlessRom,
+	validateCheckpoint
+} = require("../scripts/headless-runner.js");
+
+function makeDiagnosticRom() {
+	const rom = Buffer.alloc(0x200);
+	rom.writeUInt32LE(0xea00002e, 0x00); // Branch to the diagnostic code at 0xC0.
+	rom.write("HEADLESS TEST", 0xa0, "ascii");
+	rom.write("TEST", 0xac, "ascii");
+	rom[0xb2] = 0x96;
+	// ARM7TDMI code: select GBA bitmap mode 3, read KEYINPUT, draw red when
+	// A is held and green otherwise, draw a blue pixel, then loop.
+	rom.set(
+		[
+			0x01, 0x03, 0xa0, 0xe3, // mov r0, #0x04000000
+			0x2c, 0x10, 0x9f, 0xe5, // ldr r1, [pc, #0x2c]
+			0xb0, 0x10, 0xc0, 0xe1, // strh r1, [r0]
+			0x28, 0x00, 0x9f, 0xe5, // ldr r0, [pc, #0x28]
+			0xb0, 0x10, 0xd0, 0xe1, // ldrh r1, [r0]
+			0x06, 0x24, 0xa0, 0xe3, // mov r2, #0x06000000
+			0x01, 0x00, 0x11, 0xe3, // tst r1, #1 (KEYINPUT A)
+			0x1f, 0x30, 0xa0, 0x03, // moveq r3, #0x1f (A pressed: red)
+			0x3e, 0x3e, 0xa0, 0x13, // movne r3, #0x3e0 (released: green)
+			0xb0, 0x30, 0xc2, 0xe1, // strh r3, [r2]
+			0x02, 0x20, 0x82, 0xe2, // add r2, r2, #2
+			0x1f, 0x3b, 0xa0, 0xe3, // mov r3, #0x7c00
+			0xb0, 0x30, 0xc2, 0xe1, // strh r3, [r2]
+			0xfe, 0xff, 0xff, 0xea, // b .
+			0x03, 0x04, 0x00, 0x00, // DISPCNT: mode 3 + BG2
+			0x30, 0x01, 0x00, 0x04 // KEYINPUT register address.
+		],
+		0xc0
+	);
+	return rom;
+}
+
+function makeSramRom() {
+	const rom = Buffer.alloc(0x400);
+	rom.writeUInt32LE(0xea00007e, 0x00); // Branch to code at 0x200.
+	rom.write("SRAM SMOKE", 0xa0, "ascii");
+	rom.write("SAVE", 0xac, "ascii");
+	rom[0xb2] = 0x96;
+	rom.write("SRAM_V", 0xe4, "ascii");
+	rom.set(
+		[
+			0x0e, 0x04, 0xa0, 0xe3, // mov r0, #0x0e000000
+			0x5a, 0x10, 0xa0, 0xe3, // mov r1, #0x5a
+			0x00, 0x10, 0xc0, 0xe5, // strb r1, [r0]
+			0xfe, 0xff, 0xff, 0xea // b .
+		],
+		0x200
+	);
+	return rom;
+}
+
+function makeSramCopyRom() {
+	const rom = Buffer.alloc(0x400);
+	rom.writeUInt32LE(0xea00007e, 0x00); // Branch to code at 0x200.
+	rom.write("SRAM COPY", 0xa0, "ascii");
+	rom.write("COPY", 0xac, "ascii");
+	rom[0xb2] = 0x96;
+	rom.write("SRAM_V", 0xe4, "ascii");
+	rom.set(
+		[
+			0x0e, 0x04, 0xa0, 0xe3, // mov r0, #0x0e000000
+			0x00, 0x10, 0xd0, 0xe5, // ldrb r1, [r0]
+			0x01, 0x00, 0x80, 0xe2, // add r0, r0, #1
+			0x00, 0x10, 0xc0, 0xe5, // strb r1, [r0]
+			0xfe, 0xff, 0xff, 0xea // b .
+		],
+		0x200
+	);
+	return rom;
+}
+
+function makeFlashRom() {
+	const rom = Buffer.alloc(0x300);
+	rom.writeUInt32LE(0xea00007e, 0x00); // Branch to code at 0x200.
+	rom.write("FLASH SMOKE", 0xa0, "ascii");
+	rom.write("FLSH", 0xac, "ascii");
+	rom[0xb2] = 0x96;
+	rom.write("FLASH512_V", 0xe4, "ascii");
+	rom.set(
+		[
+			0x74, 0x00, 0x9f, 0xe5, // ldr r0, [pc, #0x74] -> 0x0e005555
+			0xaa, 0x10, 0xa0, 0xe3, // mov r1, #0xaa
+			0x00, 0x10, 0xc0, 0xe5, // strb r1, [r0]
+			0x6c, 0x00, 0x9f, 0xe5, // ldr r0, [pc, #0x6c] -> 0x0e002aaa
+			0x55, 0x10, 0xa0, 0xe3, // mov r1, #0x55
+			0x00, 0x10, 0xc0, 0xe5, // strb r1, [r0]
+			0x5c, 0x00, 0x9f, 0xe5, // ldr r0, [pc, #0x5c] -> 0x0e005555
+			0xa0, 0x10, 0xa0, 0xe3, // mov r1, #0xa0 (program command)
+			0x00, 0x10, 0xc0, 0xe5, // strb r1, [r0]
+			0x5c, 0x00, 0x9f, 0xe5, // ldr r0, [pc, #0x5c] -> 0x0e001000
+			0x5a, 0x10, 0xa0, 0xe3, // mov r1, #0x5a
+			0x00, 0x10, 0xc0, 0xe5, // strb r1, [r0]
+			0x44, 0x00, 0x9f, 0xe5, // ldr r0, [pc, #0x44] -> 0x0e005555
+			0xaa, 0x10, 0xa0, 0xe3, // mov r1, #0xaa
+			0x00, 0x10, 0xc0, 0xe5, // strb r1, [r0]
+			0x3c, 0x00, 0x9f, 0xe5, // ldr r0, [pc, #0x3c] -> 0x0e002aaa
+			0x55, 0x10, 0xa0, 0xe3, // mov r1, #0x55
+			0x00, 0x10, 0xc0, 0xe5, // strb r1, [r0]
+			0x2c, 0x00, 0x9f, 0xe5, // ldr r0, [pc, #0x2c] -> 0x0e005555
+			0x80, 0x10, 0xa0, 0xe3, // mov r1, #0x80 (erase setup)
+			0x00, 0x10, 0xc0, 0xe5, // strb r1, [r0]
+			0x20, 0x00, 0x9f, 0xe5, // ldr r0, [pc, #0x20] -> 0x0e005555
+			0xaa, 0x10, 0xa0, 0xe3, // mov r1, #0xaa
+			0x00, 0x10, 0xc0, 0xe5, // strb r1, [r0]
+			0x18, 0x00, 0x9f, 0xe5, // ldr r0, [pc, #0x18] -> 0x0e002aaa
+			0x55, 0x10, 0xa0, 0xe3, // mov r1, #0x55
+			0x00, 0x10, 0xc0, 0xe5, // strb r1, [r0]
+			0x10, 0x00, 0x9f, 0xe5, // ldr r0, [pc, #0x10] -> 0x0e000000
+			0x30, 0x10, 0xa0, 0xe3, // mov r1, #0x30 (erase sector 0)
+			0x00, 0x10, 0xc0, 0xe5, // strb r1, [r0]
+			0xfe, 0xff, 0xff, 0xea, // b .
+			0x55, 0x55, 0x00, 0x0e, // 0x0e005555
+			0xaa, 0x2a, 0x00, 0x0e, // 0x0e002aaa
+			0x00, 0x00, 0x00, 0x0e, // 0x0e000000
+			0x00, 0x10, 0x00, 0x0e // 0x0e001000
+		],
+		0x200
+	);
+	return rom;
+}
+
+function makeAtmelFlashRom() {
+	const rom = Buffer.alloc(0x280);
+	rom.writeUInt32LE(0xea00007e, 0x00); // Branch to code at 0x200.
+	rom.write("ATMEL FLASH", 0xa0, "ascii");
+	rom.write("ATML", 0xac, "ascii");
+	rom[0xb2] = 0x96;
+	rom.write("FLASH_V", 0xe4, "ascii");
+	rom.set(
+		[
+			0x30, 0x00, 0x9f, 0xe5, // ldr r0, [pc, #0x30] -> 0x0e005555
+			0xaa, 0x10, 0xa0, 0xe3, // mov r1, #0xaa
+			0x00, 0x10, 0xc0, 0xe5, // strb r1, [r0]
+			0x28, 0x00, 0x9f, 0xe5, // ldr r0, [pc, #0x28] -> 0x0e002aaa
+			0x55, 0x10, 0xa0, 0xe3, // mov r1, #0x55
+			0x00, 0x10, 0xc0, 0xe5, // strb r1, [r0]
+			0x20, 0x00, 0x9f, 0xe5, // ldr r0, [pc, #0x20] -> 0x0e005555
+			0xa0, 0x10, 0xa0, 0xe3, // mov r1, #0xa0 (page program command)
+			0x00, 0x10, 0xc0, 0xe5, // strb r1, [r0]
+			0x1c, 0x00, 0x9f, 0xe5, // ldr r0, [pc, #0x1c] -> 0x0e001000
+			0x5a, 0x10, 0xa0, 0xe3, // mov r1, #0x5a
+			0x00, 0x10, 0xc0, 0xe5, // strb r1, [r0]
+			0xfe, 0xff, 0xff, 0xea, // b .
+			0x00, 0x00, 0x00, 0x00, // Align literal pool targets.
+			0x55, 0x55, 0x00, 0x0e, // 0x0e005555
+			0xaa, 0x2a, 0x00, 0x0e, // 0x0e002aaa
+			0x55, 0x55, 0x00, 0x0e, // 0x0e005555
+			0x00, 0x00, 0x00, 0x00, // Literal-pool padding.
+			0x00, 0x10, 0x00, 0x0e // 0x0e001000
+		],
+		0x200
+	);
+	return rom;
+}
+
+test("headless runner executes ARM code and captures mode-3 VRAM colors", () => {
+	const first = runHeadlessRom({ rom: makeDiagnosticRom(), frames: 3 });
+	const second = runHeadlessRom({ rom: makeDiagnosticRom(), frames: 3 });
+	const aPressed = runHeadlessRom({
+		rom: makeDiagnosticRom(),
+		frames: 3,
+		inputSchedule: makeInputSchedule([{ frame: 0, buttons: ["A"] }], 3)
+	});
+
+	assert.equal(first.renderPath, "software");
+	assert.equal(first.frames, 3);
+	assert.ok(first.cycles > 0);
+	assert.equal(first.framebuffer.length, 240 * 160 * 2);
+	assert.deepEqual(Array.from(first.framebuffer.subarray(0, 6)), [
+		0xe0, 0x03, // no buttons: green
+		0x00, 0x7c, // blue
+		0x00, 0x00 // backdrop
+	]);
+	assert.deepEqual(Array.from(aPressed.framebuffer.subarray(0, 4)), [
+		0x1f, 0x00, // A held through the standard Gamepad API: red
+		0x00, 0x7c // blue
+	]);
+	assert.equal(
+		crypto.createHash("sha256").update(first.framebuffer).digest("hex"),
+		crypto.createHash("sha256").update(second.framebuffer).digest("hex")
+	);
+	assert.equal(first.cycles, second.cycles);
+});
+
+test("headless input schedules validate frames and map pressed buttons active-low", () => {
+	const schedule = makeInputSchedule(
+		[
+			{ frame: 0, buttons: ["A", "START"] },
+			{ frame: 2, buttons: [] }
+		],
+		3
+	);
+	assert.equal(schedule.get(0), 0x03ff & ~(1 << 0) & ~(1 << 3));
+	assert.equal(schedule.get(2), 0x03ff);
+	assert.throws(
+		() => makeInputSchedule([{ frame: 1, buttons: ["UNKNOWN"] }], 3),
+		/Unknown GBA button/
+	);
+	assert.throws(
+		() => makeInputSchedule([{ frame: 3, buttons: [] }], 3),
+		/valid frame/
+	);
+});
+
+test("headless checkpoints replace nested Blobs with serializable byte buffers", async () => {
+	const serializedBuffer = (bytes) => {
+		const prefix = Buffer.alloc(4);
+		prefix.writeUInt32LE(bytes.length);
+		return new Blob([prefix, bytes]);
+	};
+	const checkpoint = await normalizeCheckpointState({
+		mmu: { ram: serializedBuffer(Uint8Array.of(1, 2, 3)) },
+		video: { palette: serializedBuffer(Uint8Array.of(4, 5)) }
+	});
+
+	assert.ok(checkpoint.mmu.ram instanceof ArrayBuffer);
+	assert.ok(checkpoint.video.palette instanceof ArrayBuffer);
+	assert.deepEqual(Array.from(new Uint8Array(checkpoint.mmu.ram)), [1, 2, 3]);
+	assert.deepEqual(Array.from(new Uint8Array(checkpoint.video.palette)), [4, 5]);
+});
+
+test("headless checkpoints resume deterministically with a ROM identity check", async () => {
+	const rom = makeDiagnosticRom();
+	const first = runHeadlessRom({ rom, frames: 2, includeCheckpoint: true });
+	const checkpoint = {
+		...first.checkpoint,
+		state: await normalizeCheckpointState(first.checkpoint.state)
+	};
+	assert.equal(checkpoint.format, "gbajs2-headless-checkpoint");
+	assert.equal(checkpoint.version, 3);
+	assert.equal(checkpoint.romSha256, crypto.createHash("sha256").update(rom).digest("hex"));
+	assert.equal(validateCheckpoint(checkpoint, checkpoint.romSha256), checkpoint);
+
+	const resumed = runHeadlessRom({
+		rom,
+		frames: 3,
+		state: checkpoint.state,
+		rendererState: checkpoint.rendererState
+	});
+	const continuous = runHeadlessRom({ rom, frames: 5 });
+	assert.deepEqual(resumed.framebuffer, continuous.framebuffer);
+	assert.equal(resumed.cycles, continuous.cycles);
+
+	const wrongRomHash = crypto
+		.createHash("sha256")
+		.update(Buffer.concat([rom, Buffer.from([0])]))
+		.digest("hex");
+	assert.throws(
+		() => validateCheckpoint(checkpoint, wrongRomHash),
+		/ROM identity does not match/
+	);
+});
+
+test("headless runner executes cartridge SRAM writes and returns a raw save", () => {
+	const result = runHeadlessRom({ rom: makeSramRom(), frames: 3 });
+	assert.ok(result.saveData);
+	assert.equal(result.saveData.length, 0x8000);
+	assert.equal(result.saveData[0], 0x5a);
+	assert.equal(result.saveData[1], 0xff);
+});
+
+test("headless runner loads a raw save before the ROM reads and writes SRAM", () => {
+	const saveData = Buffer.alloc(0x8000, 0xff);
+	saveData[0] = 0xa7;
+	const result = runHeadlessRom({
+		rom: makeSramCopyRom(),
+		frames: 3,
+		saveData
+	});
+	assert.equal(result.saveData[0], 0xa7);
+	assert.equal(result.saveData[1], 0xa7);
+	assert.equal(result.saveData[2], 0xff);
+});
+
+test("headless runner executes Flash programming and sector erase commands", () => {
+	const saveData = Buffer.alloc(0x10000, 0xff);
+	saveData[0x100] = 0xa6;
+	const result = runHeadlessRom({ rom: makeFlashRom(), frames: 1, saveData });
+	assert.ok(result.saveData);
+	assert.equal(result.saveData.length, 0x10000);
+	assert.equal(result.saveData[0], 0xff);
+	assert.equal(result.saveData[1], 0xff);
+	assert.equal(result.saveData[0x100], 0xff);
+	assert.equal(result.saveData[0x1000], 0x5a);
+});
+
+test("headless runner detects Atmel FLASH_V and starts 128-byte page programming", () => {
+	const saveData = Buffer.alloc(0x10000, 0xff);
+	saveData[0x1001] = 0x24;
+	const result = runHeadlessRom({ rom: makeAtmelFlashRom(), frames: 1, saveData });
+	assert.ok(result.saveData);
+	assert.equal(result.saveData.length, 0x10000);
+	assert.equal(result.saveData[0x1000], 0x5a);
+	assert.equal(result.saveData[0x1001], 0xff);
+	assert.equal(result.saveData[0x107f], 0xff);
+	assert.equal(result.saveData[0x1080], 0xff);
+});
+
+test("headless runner CLI writes a full raw framebuffer", (t) => {
+	const directory = fs.mkdtempSync(path.join(os.tmpdir(), "gbajs2-headless-"));
+	t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+	const romPath = path.join(directory, "loop.gba");
+	const outputPath = path.join(directory, "frame.bgr555");
+	fs.writeFileSync(romPath, makeDiagnosticRom());
+	const result = spawnSync(
+		process.execPath,
+		[
+			path.resolve(__dirname, "../scripts/headless-runner.js"),
+			"--rom", romPath,
+			"--frames", "2",
+			"--output", outputPath
+		],
+		{ encoding: "utf8" }
+	);
+
+	assert.equal(result.status, 0, result.stderr);
+	assert.match(result.stderr, /Rendered 2 frame/);
+	assert.equal(fs.statSync(outputPath).size, 240 * 160 * 2);
+});
+
+test("headless runner CLI loads and exports raw SRAM files", (t) => {
+	const directory = fs.mkdtempSync(path.join(os.tmpdir(), "gbajs2-save-"));
+	t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+	const romPath = path.join(directory, "sram-copy.gba");
+	const framePath = path.join(directory, "frame.bgr555");
+	const inputSavePath = path.join(directory, "input.sav");
+	const outputSavePath = path.join(directory, "output.sav");
+	const inputSave = Buffer.alloc(0x8000, 0xff);
+	inputSave[0] = 0xa7;
+	fs.writeFileSync(romPath, makeSramCopyRom());
+	fs.writeFileSync(inputSavePath, inputSave);
+	const result = spawnSync(
+		process.execPath,
+		[
+			path.resolve(__dirname, "../scripts/headless-runner.js"),
+			"--rom", romPath,
+			"--frames", "2",
+			"--output", framePath,
+			"--save-input", inputSavePath,
+			"--save-output", outputSavePath
+		],
+		{ encoding: "utf8" }
+	);
+
+	assert.equal(result.status, 0, result.stderr);
+	const savedata = fs.readFileSync(outputSavePath);
+	assert.equal(savedata.length, 0x8000);
+	assert.equal(savedata[0], 0xa7);
+	assert.equal(savedata[1], 0xa7);
+});
