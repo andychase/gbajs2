@@ -814,20 +814,27 @@ class GameBoyAdvance {
 		}
 		return false;
 	}
-	freeze() {
+	freeze(forRestore) {
 		return {
 			cpu: this.cpu.freeze(),
-			mmu: this.mmu.freeze(),
-			irq: this.irq.freeze(),
-			io: this.io.freeze(),
+			mmu: this.mmu.freeze(forRestore),
+			irq: this.irq.freeze(forRestore),
+			io: this.io.freeze(forRestore),
 			sio: this.sio.freeze(),
 			audio: this.audio.freeze(),
-			video: this.video.freeze()
+			video: this.video.freeze(forRestore)
 		};
 	}
-	defrost(frost) {
+	defrost(frost, validatedMmuState) {
+		if (this.mmu && typeof this.mmu.validateStateSnapshot === "function") {
+			if (!frost || !frost.mmu) {
+				throw new TypeError("Save-state memory data is missing");
+			}
+			validatedMmuState =
+				validatedMmuState || this.mmu.validateStateSnapshot(frost.mmu);
+		}
 		this.cpu.defrost(frost.cpu);
-		this.mmu.defrost(frost.mmu);
+		this.mmu.defrost(frost.mmu, validatedMmuState);
 		this.video.defrost(frost.video);
 		this.irq.defrost(frost.irq);
 		this.io.defrost(frost.io);
@@ -844,9 +851,19 @@ class GameBoyAdvance {
 		this.irq.pollNextEvent();
 	}
 	restoreState(frost) {
-		var previous = this.freeze();
+		// Reject incompatible cartridge data before CPU, video, or device state is
+		// changed. This keeps a failed restore from pairing the previous machine
+		// state with a different battery-save timeline.
+		var validatedMmuState;
+		if (this.mmu && typeof this.mmu.validateStateSnapshot === "function") {
+			if (!frost || !frost.mmu) {
+				throw new TypeError("Save-state memory data is missing");
+			}
+			validatedMmuState = this.mmu.validateStateSnapshot(frost.mmu);
+		}
+		var previous = this.freeze(true);
 		try {
-			this.defrost(frost);
+			this.defrost(frost, validatedMmuState);
 		} catch (error) {
 			try {
 				this.defrost(previous);

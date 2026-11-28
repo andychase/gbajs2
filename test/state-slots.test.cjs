@@ -380,6 +380,69 @@ test("imported state files validate the game and can restore without browser sto
 	assert.equal(otherGba.defrostCount, 0);
 });
 
+test("legacy array normalization preserves imported __proto__ as a data field", async () => {
+	const { StateSlots, StateStore, Serializer, Pointer } = makeHarness(null);
+	const serializer = makeBinarySerializer(Serializer, Pointer);
+	const targetCart = cart("PROTO", [9, 8, 7, 6]);
+	const gameId = await StateSlots.identifyRom(targetCart);
+	const snapshot = Object.create(null);
+	Object.defineProperty(snapshot, "__proto__", {
+		configurable: true,
+		enumerable: true,
+		value: { polluted: true },
+		writable: true
+	});
+	snapshot.cpu = { gprs: { 0: 7, 1: 9 } };
+	const stateBlob = serializer.serialize(snapshot);
+	const file = serializer.serialize({
+		format: "gbajs2-state-slot",
+		version: 2,
+		gameId,
+		romTitle: "Prototype regression",
+		slot: 1,
+		savedAt: 10,
+		state: serializer.prefix(stateBlob)
+	});
+	const gba = makeGba(targetCart);
+	const slots = new StateSlots(gba, serializer, new StateStore());
+
+	await slots.import(file, 1);
+	assert.equal(Object.getPrototypeOf(gba.restoredState).polluted, undefined);
+	assert.equal(
+		Object.prototype.hasOwnProperty.call(gba.restoredState, "__proto__"),
+		true
+	);
+	assert.equal(
+		Object.getOwnPropertyDescriptor(gba.restoredState, "__proto__").value.polluted,
+		true
+	);
+	assert.equal(Object.prototype.polluted, undefined);
+	assert.deepEqual(Array.from(gba.restoredState.cpu.gprs), [7, 9]);
+});
+
+test("version 1 state exports remain importable after the version 2 format update", async () => {
+	const { StateSlots, StateStore } = makeHarness(null);
+	const serializer = makeSerializer();
+	const targetCart = cart("V1ST", [1, 3, 3, 7]);
+	const gameId = await StateSlots.identifyRom(targetCart);
+	const nestedState = serializer.serialize({ counter: 77 });
+	const legacyFile = serializer.serialize({
+		format: "gbajs2-state-slot",
+		version: 1,
+		gameId,
+		romTitle: "Legacy export",
+		slot: 1,
+		savedAt: 10,
+		state: serializer.prefix(nestedState)
+	});
+	const gba = makeGba(targetCart);
+	const slots = new StateSlots(gba, serializer, new StateStore());
+
+	const imported = await slots.import(legacyFile, 4);
+	assert.equal(gba.counter, 77);
+	assert.equal(imported.slot, 4);
+});
+
 test("legacy save-state structs restore known arrays and exported blobs keep their length prefix", async () => {
 	const { StateSlots, StateStore } = makeHarness();
 	const store = new StateStore();
@@ -435,6 +498,15 @@ test("binary save-state export/import preserves nested blobs and arrays", async 
 		[[11], []]
 	);
 	assert.deepEqual(Array.from(targetGba.restoredState.irq.pendingHLEBIOSCalls), []);
+	assert.deepEqual(
+		Array.from(new Uint8Array(targetGba.restoredState.mmu.ram)),
+		[0xaa, 0x55]
+	);
+
+	// Import also stores a new slot. Load that persisted slot to verify that
+	// ArrayBuffer blobs survive the import → save → load path.
+	targetGba.restoredState = null;
+	await targetSlots.load(2);
 	assert.deepEqual(
 		Array.from(new Uint8Array(targetGba.restoredState.mmu.ram)),
 		[0xaa, 0x55]

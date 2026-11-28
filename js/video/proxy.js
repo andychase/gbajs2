@@ -264,12 +264,15 @@ class GameBoyAdvanceRenderProxy {
 
 		this.worker.postMessage({ type: 'clear', SIZE_VRAM: mmu.SIZE_VRAM, SIZE_OAM: mmu.SIZE_OAM });
 	}
-	freeze(encodeBase64) {
+	freeze(encodeBase64, forRestore) {
+		var snapshotBuffer = function (buffer) {
+			return forRestore ? buffer.slice(0) : Serializer.prefix(buffer);
+		};
 		return {
-			'palette': Serializer.prefix(this.palette.combine()),
-			'vram': Serializer.prefix(this.vram.combine()),
-			'oam': Serializer.prefix(this.oam.combine()),
-			'pendingOamPrime': Serializer.prefix(
+			'palette': snapshotBuffer(this.palette.combine()),
+			'vram': snapshotBuffer(this.vram.combine()),
+			'oam': snapshotBuffer(this.oam.combine()),
+			'pendingOamPrime': snapshotBuffer(
 				this.pendingOamPrime || new ArrayBuffer(0)
 			)
 		};

@@ -161,9 +161,11 @@ class GameBoyAdvanceIO {
 		this.registers[this.JOY_TRANS >> 1] = 0xffff;
 		this.registers[this.JOY_TRANS_HI >> 1] = 0xffff;
 	}
-	freeze() {
+	freeze(forRestore) {
 		return {
-			registers: Serializer.prefix(this.registers.buffer)
+			registers: forRestore
+				? this.registers.buffer.slice(0)
+				: Serializer.prefix(this.registers.buffer)
 		};
 	}
 	defrost(frost) {

@@ -5,7 +5,7 @@
 	var DATABASE_VERSION = 1;
 	var STORE_NAME = "states";
 	var STATE_FORMAT = "gbajs2-state-slot";
-	var STATE_FORMAT_VERSION = 1;
+	var STATE_FORMAT_VERSION = 2;
 	var romIdentityCache = new WeakMap();
 	var LEGACY_ARRAY_PATHS = {
 		"cpu.gprs": true,
@@ -29,7 +29,10 @@
 		}
 		if (
 			!Array.isArray(value) &&
-			(LEGACY_ARRAY_PATHS[path] || /^cpu\.bankedRegisters\.\d+$/.test(path))
+			(
+				Object.prototype.hasOwnProperty.call(LEGACY_ARRAY_PATHS, path) ||
+				/^cpu\.bankedRegisters\.\d+$/.test(path)
+			)
 		) {
 			var keys = Object.keys(value).filter(function (key) {
 				return /^(0|[1-9]\d*)$/.test(key);
@@ -45,10 +48,15 @@
 			return legacyArray;
 		}
 		Object.keys(value).forEach(function (key) {
-			value[key] = normalizeLegacyStateArrays(
-				value[key],
-				path ? path + "." + key : key
-			);
+			Object.defineProperty(value, key, {
+				configurable: true,
+				enumerable: true,
+				value: normalizeLegacyStateArrays(
+					value[key],
+					path ? path + "." + key : key
+				),
+				writable: true
+			});
 		});
 		return value;
 	}
@@ -501,7 +509,8 @@
 				return deserialize(self.serializer, file).then(function (payload) {
 					if (
 						payload.format !== STATE_FORMAT ||
-						payload.version !== STATE_FORMAT_VERSION ||
+						(payload.version !== 1 &&
+							payload.version !== STATE_FORMAT_VERSION) ||
 						payload.gameId !== gameId ||
 						!payload.state
 					) {

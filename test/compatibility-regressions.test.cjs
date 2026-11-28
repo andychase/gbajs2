@@ -1192,6 +1192,52 @@ test("Serializer round-trips nested save-state data through its public API", asy
 	);
 });
 
+test("Serializer preserves nulls and binary blobs when imported states are saved again", async () => {
+	const source = Object.create(null);
+	Object.defineProperty(source, "__proto__", {
+		configurable: true,
+		enumerable: true,
+		value: { polluted: true },
+		writable: true
+	});
+	source.sio = { uart: { txShift: null, optional: undefined } };
+	source.timing = {
+		cycles: 0x100000001,
+		signedRegister: -123456789,
+		fractional: -0.25,
+		negativeZero: -0
+	};
+	source.mmu = {
+		ram: Serializer.prefix(Uint8Array.of(0xaa, 0x55).buffer),
+		iram: Serializer.prefix(Uint8Array.of(0x12, 0x34).buffer),
+		view: new Uint8Array([0x78, 0x9a])
+	};
+
+	const decode = async (blob) =>
+		Serializer.deserealizeStream(
+			new DataView(await blob.arrayBuffer()),
+			new Pointer()
+		);
+	const importedState = await decode(Serializer.serialize(source));
+	assert.equal(importedState.sio.uart.txShift, null);
+	assert.equal(importedState.sio.uart.optional, undefined);
+	assert.equal(importedState.timing.cycles, 0x100000001);
+	assert.equal(importedState.timing.signedRegister, -123456789);
+	assert.equal(importedState.timing.fractional, -0.25);
+	assert.equal(Object.is(importedState.timing.negativeZero, -0), true);
+	assert.equal(Object.prototype.polluted, undefined);
+	assert.equal(Object.getPrototypeOf(importedState).polluted, undefined);
+	assert.equal(Object.prototype.hasOwnProperty.call(importedState, "__proto__"), true);
+	assert.equal(importedState.__proto__.polluted, true);
+	assert.equal(new Uint8Array(importedState.mmu.ram)[0], 0xaa);
+
+	const savedAgain = await decode(Serializer.serialize(importedState));
+	assert.deepEqual(Array.from(new Uint8Array(savedAgain.mmu.ram)), [0xaa, 0x55]);
+	assert.deepEqual(Array.from(new Uint8Array(savedAgain.mmu.iram)), [0x12, 0x34]);
+	assert.deepEqual(Array.from(new Uint8Array(savedAgain.mmu.view)), [0x78, 0x9a]);
+	assert.equal(savedAgain.sio.uart.txShift, null);
+});
+
 test("PNG save-state decoding waits until the image has loaded", async () => {
 	const serialized = new Uint8Array(
 		await Serializer.serialize({ version: 3, cpu: { cycles: 87 } }).arrayBuffer()
@@ -1513,6 +1559,112 @@ function saveMemoryMmu(saveMarker, productCode, keypad, gpioMarker = "") {
 	mmu.loadRom(rom, true);
 	return mmu;
 }
+
+test("invalid save-state cartridge data is rejected before changing live memory", () => {
+	const mmu = saveMemoryMmu("SRAM_V");
+	const ram = mmu.memory[mmu.REGION_WORKING_RAM].buffer;
+	const iram = mmu.memory[mmu.REGION_WORKING_IRAM].buffer;
+	new Uint8Array(ram)[0] = 0xa1;
+	new Uint8Array(iram)[0] = 0xb2;
+	mmu.save.bytes[0] = 0xc3;
+
+	const zeroRam = new ArrayBuffer(ram.byteLength);
+	const zeroIram = new ArrayBuffer(iram.byteLength);
+	const baseState = {
+		ram: zeroRam,
+		iram: zeroIram,
+		savedata: { type: "flash", data: new ArrayBuffer(mmu.save.buffer.byteLength) }
+	};
+	assert.throws(() => mmu.defrost(baseState), /does not match/);
+	assert.equal(new Uint8Array(mmu.memory[mmu.REGION_WORKING_RAM].buffer)[0], 0xa1);
+	assert.equal(new Uint8Array(mmu.memory[mmu.REGION_WORKING_IRAM].buffer)[0], 0xb2);
+	assert.equal(mmu.save.bytes[0], 0xc3);
+
+	assert.throws(
+		() => mmu.defrost({
+			ram: zeroRam,
+			iram: zeroIram,
+			savedata: { type: "sram", data: new ArrayBuffer(1) }
+		}),
+		/unexpected size/
+	);
+	assert.equal(new Uint8Array(mmu.memory[mmu.REGION_WORKING_RAM].buffer)[0], 0xa1);
+	assert.equal(mmu.save.bytes[0], 0xc3);
+
+	const gba = Object.create(GBA.prototype);
+	let froze = false;
+	gba.mmu = mmu;
+	gba.freeze = () => { froze = true; return {}; };
+	gba.defrost = () => { throw new Error("invalid state reached defrost"); };
+	assert.throws(() => gba.restoreState({ mmu: baseState }), /does not match/);
+	assert.equal(froze, false);
+
+	let cpuMutated = false;
+	const directGba = Object.create(GBA.prototype);
+	directGba.mmu = mmu;
+	directGba.cpu = { defrost() { cpuMutated = true; } };
+	assert.throws(
+		() => directGba.defrost({ mmu: baseState }),
+		/does not match/
+	);
+	assert.equal(cpuMutated, false);
+});
+
+test("a failed full restore rolls back RAM and battery data synchronously", () => {
+	const mmu = saveMemoryMmu("SRAM_V");
+	new Uint8Array(mmu.memory[mmu.REGION_WORKING_RAM].buffer)[0] = 0x21;
+	mmu.save.bytes[0] = 0x43;
+	const restoreError = new Error("video state rejected");
+	const gba = Object.create(GBA.prototype);
+	let cpuValue = 7;
+	let videoValue = 11;
+	Object.assign(gba, {
+		mmu,
+		cpu: {
+			freeze() { return { value: cpuValue }; },
+			defrost(state) { cpuValue = state.value; }
+		},
+		video: {
+			freeze() { return { value: videoValue, fail: false }; },
+			defrost(state) {
+				videoValue = state.value;
+				if (state.fail) {
+					videoValue = -1;
+					throw restoreError;
+				}
+			}
+		},
+		irq: {
+			stopped: false,
+			freeze() { return {}; },
+			defrost() {},
+			pollNextEvent() {}
+		},
+		io: {
+			SOUNDBIAS: 0,
+			registers: new Uint16Array(1),
+			freeze() { return {}; },
+			defrost() {}
+		},
+		sio: { freeze() { return {}; }, defrost() {} },
+		audio: { freeze() { return {}; }, defrost() {}, pause() {} },
+		running: false,
+		paused: true
+	});
+
+	const target = gba.freeze(true);
+	target.cpu.value = 99;
+	target.mmu.ram = new ArrayBuffer(mmu.SIZE_WORKING_RAM);
+	target.mmu.savedata.data = new ArrayBuffer(mmu.save.buffer.byteLength);
+	target.video.value = 99;
+	target.video.fail = true;
+	assert.throws(() => gba.restoreState(target), (error) => error === restoreError);
+	assert.equal(restoreError.stateRestoreRollbackFailed, undefined);
+	assert.equal(cpuValue, 7);
+	assert.equal(videoValue, 11);
+	assert.equal(new Uint8Array(mmu.memory[mmu.REGION_WORKING_RAM].buffer)[0], 0x21);
+	assert.equal(mmu.save.bytes[0], 0x43);
+});
 
 test("short cartridge images are rejected without throwing while reading the header", () => {
 	const mmu = new MMU();
@@ -3377,6 +3529,18 @@ test("render proxy save states preserve a pending line-zero OAM prime", async ()
 	proxy.clear({ SIZE_PALETTE_RAM: 0x400, SIZE_VRAM: 0x18000, SIZE_OAM: 0x400 });
 	proxy.oam.store16(0, 0x0200);
 	proxy.primeObjOamForLineZero();
+	const restoreSnapshot = proxy.freeze(undefined, true);
+	assert.equal(Object.prototype.toString.call(restoreSnapshot.palette), "[object ArrayBuffer]");
+	assert.equal(
+		Object.prototype.toString.call(restoreSnapshot.pendingOamPrime),
+		"[object ArrayBuffer]"
+	);
+	const synchronousRestore = Object.create(RenderProxy.prototype);
+	synchronousRestore.worker = { postMessage() {} };
+	synchronousRestore.clear({ SIZE_PALETTE_RAM: 0x400, SIZE_VRAM: 0x18000, SIZE_OAM: 0x400 });
+	synchronousRestore.defrost(restoreSnapshot);
+	assert.equal(new Uint16Array(synchronousRestore.pendingOamPrime)[0], 0x0200);
+
 	const frozen = proxy.freeze();
 	const bytes = new Uint8Array(await frozen.pendingOamPrime.arrayBuffer());
 	assert.equal(new DataView(bytes.buffer).getUint32(0, true), 0x400);
@@ -9999,6 +10163,12 @@ test("software renderer save states preserve palette, VRAM, and derived OAM", as
 	source.oam.store16(0, 5);
 	source.oam.store16(2, 0x23);
 	source.oam.store16(4, 0x1401);
+	const restoreSnapshot = source.freeze(undefined, true);
+	assert.equal(Object.prototype.toString.call(restoreSnapshot.palette), "[object ArrayBuffer]");
+	assert.equal(Object.prototype.toString.call(restoreSnapshot.vram), "[object ArrayBuffer]");
+	source.vram.store16(0x1fffe, 0);
+	source.defrost(restoreSnapshot);
+	assert.equal(source.vram.loadU16(0x17ffe), 0x9abc);
 
 	const serialized = Serializer.serialize(source.freeze());
 	const state = Serializer.deserealizeStream(

@@ -49,6 +49,9 @@ class Serializer {
 	static TAG_BLOB = 4;
 	static TAG_BOOLEAN = 5;
 	static TAG_ARRAY = 6;
+	static TAG_NULL = 7;
+	static TAG_UNDEFINED = 8;
+	static TAG_NUMBER = 9;
 	static TYPE = "application/octet-stream";
 
 	static pack(value) {
@@ -60,6 +63,12 @@ class Serializer {
 	static pack8(value) {
 		var object = new DataView(new ArrayBuffer(1));
 		object.setUint8(0, value, true);
+		return object.buffer;
+	}
+
+	static packNumber(value) {
+		var object = new DataView(new ArrayBuffer(8));
+		object.setFloat64(0, value, true);
 		return object.buffer;
 	}
 
@@ -77,18 +86,34 @@ class Serializer {
 		var parts = [];
 		var size = 4;
 		for (var i in stream) {
-			if (stream.hasOwnProperty(i)) {
+			if (Object.prototype.hasOwnProperty.call(stream, i)) {
 				var tag;
 				var head = Serializer.prefix(i);
-				var body;
-				if (Array.isArray(stream[i])) {
+				var body = null;
+				if (stream[i] === null) {
+					tag = Serializer.TAG_NULL;
+				} else if (typeof stream[i] === "undefined") {
+					tag = Serializer.TAG_UNDEFINED;
+				} else if (Array.isArray(stream[i])) {
 					tag = Serializer.TAG_ARRAY;
 					body = Serializer.serialize(stream[i]);
 				} else {
 					switch (typeof stream[i]) {
 						case "number":
-							tag = Serializer.TAG_INT;
-							body = Serializer.pack(stream[i]);
+							if (
+								Number.isInteger(stream[i]) &&
+								stream[i] >= 0 &&
+								stream[i] <= 0xffffffff &&
+								!Object.is(stream[i], -0)
+							) {
+								tag = Serializer.TAG_INT;
+								body = Serializer.pack(stream[i]);
+							} else {
+								// CPU cycle counts outgrow 32 bits in long play sessions, and
+								// signed/fractional fields must not silently wrap or truncate.
+								tag = Serializer.TAG_NUMBER;
+								body = Serializer.packNumber(stream[i]);
+							}
 							break;
 						case "string":
 							tag = Serializer.TAG_STRING;
@@ -98,6 +123,15 @@ class Serializer {
 							if (stream[i].type == Serializer.TYPE) {
 								tag = Serializer.TAG_BLOB;
 								body = stream[i];
+							} else if (
+								Object.prototype.toString.call(stream[i]) ===
+									"[object ArrayBuffer]" ||
+								ArrayBuffer.isView(stream[i])
+							) {
+								// Deserialized blobs are ArrayBuffers. Preserve them when an
+								// imported state is stored again in a save slot.
+								tag = Serializer.TAG_BLOB;
+								body = Serializer.prefix(stream[i]);
 							} else {
 								tag = Serializer.TAG_STRUCT;
 								body = Serializer.serialize(stream[i]);
@@ -108,17 +142,17 @@ class Serializer {
 							body = Serializer.pack8(stream[i]);
 							break;
 						default:
-							console.log(stream[i]);
-							break;
+							throw new TypeError(
+								"Unsupported save-state value: " + typeof stream[i]
+							);
 					}
 				}
-				size +=
-					1 +
-					head.size +
-					(body.size || body.byteLength || body.length);
+				size += 1 + head.size + (body ? body.size || body.byteLength || body.length : 0);
 				parts.push(Serializer.pack8(tag));
 				parts.push(head);
-				parts.push(body);
+				if (body) {
+					parts.push(body);
+				}
 			}
 		}
 		parts.unshift(Serializer.pack(size));
@@ -158,6 +192,9 @@ class Serializer {
 				case Serializer.TAG_INT:
 					body = view.getUint32(pointer.advance(4), true);
 					break;
+				case Serializer.TAG_NUMBER:
+					body = view.getFloat64(pointer.advance(8), true);
+					break;
 				case Serializer.TAG_STRING:
 					body = pointer.readString(view);
 					break;
@@ -177,8 +214,21 @@ class Serializer {
 				case Serializer.TAG_BOOLEAN:
 					body = !!view.getUint8(pointer.advance(1));
 					break;
+				case Serializer.TAG_NULL:
+					body = null;
+					break;
+				case Serializer.TAG_UNDEFINED:
+					body = undefined;
+					break;
+				default:
+					throw new Error("Unknown serialized data type: " + tag);
 			}
-			object[head] = body;
+			Object.defineProperty(object, head, {
+				configurable: true,
+				enumerable: true,
+				value: body,
+				writable: true
+			});
 		}
 		if (pointer.mark() > remaining) {
 			throw "Size of serialized data exceeded";

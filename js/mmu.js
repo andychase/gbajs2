@@ -631,17 +631,20 @@ class GameBoyAdvanceMMU {
 			this.core.io.DMA3CNT_HI >> 1
 		];
 	}
-	freeze() {
+	freeze(forRestore) {
+		var snapshotBuffer = function (buffer) {
+			return forRestore ? buffer.slice(0) : Serializer.prefix(buffer);
+		};
 		var frost = {
-			ram: Serializer.prefix(this.memory[this.REGION_WORKING_RAM].buffer),
-			iram: Serializer.prefix(
+			ram: snapshotBuffer(this.memory[this.REGION_WORKING_RAM].buffer),
+			iram: snapshotBuffer(
 				this.memory[this.REGION_WORKING_IRAM].buffer
 			)
 		};
 		if (this.save instanceof SRAMSavedata) {
 			frost.savedata = {
 				type: "sram",
-				data: Serializer.prefix(this.save.buffer)
+				data: snapshotBuffer(this.save.buffer)
 			};
 		} else if (this.save instanceof FlashSavedata) {
 			var flashCycles = this.save.getCurrentCycle();
@@ -653,7 +656,7 @@ class GameBoyAdvanceMMU {
 					: 0;
 			frost.savedata = {
 				type: "flash",
-				data: Serializer.prefix(this.save.buffer),
+				data: snapshotBuffer(this.save.buffer),
 				bank: this.save.bank === this.save.bank1 ? 1 : 0,
 				idMode: this.save.idMode,
 				first: this.save.first,
@@ -668,7 +671,7 @@ class GameBoyAdvanceMMU {
 		} else if (this.save instanceof EEPROMSavedata) {
 			frost.savedata = {
 				type: "eeprom",
-				data: Serializer.prefix(this.save.buffer),
+				data: snapshotBuffer(this.save.buffer),
 				realSize: this.save.realSize,
 				exportSize: this.save.exportSize,
 				writeAddress: this.save.writeAddress,
@@ -702,65 +705,87 @@ class GameBoyAdvanceMMU {
 		}
 		return frost;
 	}
-	defrost(frost) {
-		var saveSnapshot = frost && frost.savedata;
-		var hasSavedataSnapshot = !!(
-			frost &&
-			Object.prototype.hasOwnProperty.call(frost, "savedata")
-		);
-		var restoredSavedataState = false;
-		var expectedSaveType = this.save instanceof SRAMSavedata
-			? "sram"
-			: this.save instanceof FlashSavedata
-				? "flash"
-				: this.save instanceof EEPROMSavedata
-				? "eeprom"
-				: null;
-		var savedataView = null;
-		if (hasSavedataSnapshot) {
+	validateStateSnapshot(frost) {
+		if (!frost || typeof frost !== "object") {
+			throw new TypeError("Save-state memory data is missing");
+		}
+		var copyByteBuffer = function (value, label, expectedSize) {
+			var view = null;
+			var isArrayBuffer =
+				value instanceof ArrayBuffer ||
+				Object.prototype.toString.call(value) === "[object ArrayBuffer]";
+			if (isArrayBuffer) {
+				view = new Uint8Array(value);
+			} else if (ArrayBuffer.isView(value)) {
+				view = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+			}
+			if (!view) {
+				throw new TypeError("Save-state " + label + " is not a byte buffer");
+			}
+			if (view.byteLength !== expectedSize) {
+				throw new RangeError("Save-state " + label + " has an unexpected size");
+			}
+			var copy = new Uint8Array(view.byteLength);
+			copy.set(view);
+			return copy.buffer;
+		};
+		var state = {
+			ram: copyByteBuffer(
+				frost.ram,
+				"work RAM",
+				this.memory[this.REGION_WORKING_RAM].buffer.byteLength
+			),
+			iram: copyByteBuffer(
+				frost.iram,
+				"internal RAM",
+				this.memory[this.REGION_WORKING_IRAM].buffer.byteLength
+			),
+			hasSavedataSnapshot: Object.prototype.hasOwnProperty.call(
+				frost,
+				"savedata"
+			),
+			saveSnapshot: frost.savedata || null,
+			expectedSaveType: this.save instanceof SRAMSavedata
+				? "sram"
+				: this.save instanceof FlashSavedata
+					? "flash"
+					: this.save instanceof EEPROMSavedata
+						? "eeprom"
+						: null,
+			savedataBuffer: null
+		};
+		if (state.hasSavedataSnapshot) {
 			if (
-				!expectedSaveType ||
-				!saveSnapshot ||
-				saveSnapshot.type !== expectedSaveType
+				!state.expectedSaveType ||
+				!state.saveSnapshot ||
+				state.saveSnapshot.type !== state.expectedSaveType
 			) {
 				throw new TypeError(
 					"Save-state cartridge data does not match the loaded cartridge"
 				);
 			}
-			var savedataBytes = saveSnapshot.data;
-			var isSavedataArrayBuffer =
-				savedataBytes instanceof ArrayBuffer ||
-				Object.prototype.toString.call(savedataBytes) === "[object ArrayBuffer]";
-			var savedataView = isSavedataArrayBuffer
-				? new Uint8Array(savedataBytes)
-				: ArrayBuffer.isView(savedataBytes)
-					? new Uint8Array(
-						savedataBytes.buffer,
-						savedataBytes.byteOffset,
-						savedataBytes.byteLength
-					)
-					: null;
-			if (!savedataView) {
-				throw new TypeError("Save-state cartridge data is not a byte buffer");
-			}
-			if (savedataView.byteLength !== this.save.buffer.byteLength) {
-				throw new RangeError(
-					"Save-state cartridge data has an unexpected size"
-				);
-			}
+			state.savedataBuffer = copyByteBuffer(
+				state.saveSnapshot.data,
+				"cartridge data",
+				this.save.buffer.byteLength
+			);
 		}
+		return state;
+	}
+	defrost(frost, validatedState) {
+		validatedState = validatedState || this.validateStateSnapshot(frost);
+		var saveSnapshot = validatedState.saveSnapshot;
+		var hasSavedataSnapshot = validatedState.hasSavedataSnapshot;
+		var restoredSavedataState = false;
+		var expectedSaveType = validatedState.expectedSaveType;
 
 		// Validate cartridge data before replacing any live RAM. A damaged or
 		// mismatched state must not restore CPU/video state while silently keeping
 		// the newer battery save, which can make the two timelines disagree.
-		this.memory[this.REGION_WORKING_RAM].replaceData(frost.ram);
-		this.memory[this.REGION_WORKING_IRAM].replaceData(frost.iram);
+		this.memory[this.REGION_WORKING_RAM].replaceData(validatedState.ram);
+		this.memory[this.REGION_WORKING_IRAM].replaceData(validatedState.iram);
 		if (hasSavedataSnapshot) {
-			var savedataBuffer = savedataView.buffer.slice(
-				savedataView.byteOffset,
-				savedataView.byteOffset + savedataView.byteLength
-			);
-			this.save.replaceData(savedataBuffer);
+			this.save.replaceData(validatedState.savedataBuffer);
 			restoredSavedataState = true;
 			if (expectedSaveType === "flash") {
 				var flash = this.save;

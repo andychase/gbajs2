@@ -87,15 +87,19 @@ class GameBoyAdvanceInterruptHandler {
 		this.pendingHLEBIOSCalls = [];
 		this.resetSP();
 	}
-	freeze() {
+	freeze(forRestore) {
 		return {
 			enable: this.enable,
 			halted: this.halted,
 			stopped: this.stopped,
 			enabledIRQs: this.enabledIRQs,
 			interruptFlags: this.interruptFlags,
-			dma: this.dma,
-			timers: this.timers,
+			dma: forRestore
+				? this.dma.map(function (dma) { return Object.assign({}, dma); })
+				: this.dma,
+			timers: forRestore
+				? this.timers.map(function (timer) { return Object.assign({}, timer); })
+				: this.timers,
 			nextEvent: this.nextEvent,
 			springIRQ: this.springIRQ,
 			pendingHLEBIOSCalls: this.pendingHLEBIOSCalls.map(function (pending) {

@@ -1117,7 +1117,10 @@ class GameBoyAdvanceSoftwareRenderer {
 		this.stageObjOam();
 		this.lastObjScanline = this.VERTICAL_TOTAL_PIXELS - 1;
 	}
-	freeze() {
+	freeze(encodeBase64, forRestore) {
+		var snapshotBuffer = function (buffer) {
+			return forRestore ? buffer.slice(0) : Serializer.prefix(buffer);
+		};
 		var palette = new Uint16Array(512);
 		var oamScalers = new Float64Array(32 * 4);
 		var objOamScalers = new Float64Array(32 * 4);
@@ -1141,18 +1144,18 @@ class GameBoyAdvanceSoftwareRenderer {
 			objOamDisabled[i] = this.objOam.objs[i].disable;
 		}
 		return {
-			palette: Serializer.prefix(palette.buffer),
-			vram: Serializer.prefix(this.vram.buffer.buffer),
-			oam: Serializer.prefix(this.oam.buffer.buffer),
-			oamWriteVersions: Serializer.prefix(this.oam.writeVersions.buffer),
+			palette: snapshotBuffer(palette.buffer),
+			vram: snapshotBuffer(this.vram.buffer.buffer),
+			oam: snapshotBuffer(this.oam.buffer.buffer),
+			oamWriteVersions: snapshotBuffer(this.oam.writeVersions.buffer),
 			oamWriteEpoch: this.oam.writeEpoch,
 			oamInitialized: this.oam.initialized,
-			oamDisabled: Serializer.prefix(oamDisabled.buffer),
-			oamScalers: Serializer.prefix(oamScalers.buffer),
-			objOam: Serializer.prefix(this.objOam.buffer.buffer),
-			objOamAppliedVersions: Serializer.prefix(this.objOamAppliedVersions.buffer),
-			objOamDisabled: Serializer.prefix(objOamDisabled.buffer),
-			objOamScalers: Serializer.prefix(objOamScalers.buffer),
+			oamDisabled: snapshotBuffer(oamDisabled.buffer),
+			oamScalers: snapshotBuffer(oamScalers.buffer),
+			objOam: snapshotBuffer(this.objOam.buffer.buffer),
+			objOamAppliedVersions: snapshotBuffer(this.objOamAppliedVersions.buffer),
+			objOamDisabled: snapshotBuffer(objOamDisabled.buffer),
+			objOamScalers: snapshotBuffer(objOamScalers.buffer),
 			lastObjScanline: this.lastObjScanline === null
 				? -1
 				: this.lastObjScanline

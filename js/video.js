@@ -196,7 +196,7 @@ class GameBoyAdvanceVideo {
 		this.nextVblankIRQ = 0;
 		this.nextVcounterIRQ = 0;
 	}
-	freeze() {
+	freeze(forRestore) {
 		return {
 			timingVersion: 2,
 			inHblank: this.inHblank,
@@ -213,7 +213,7 @@ class GameBoyAdvanceVideo {
 			nextHblankIRQ: this.nextHblankIRQ,
 			nextVblankIRQ: this.nextVblankIRQ,
 			nextVcounterIRQ: this.nextVcounterIRQ,
-			renderPath: this.renderPath.freeze(this.core.encodeBase64)
+			renderPath: this.renderPath.freeze(this.core.encodeBase64, forRestore)
 		};
 	}
 	defrost(frost) {
