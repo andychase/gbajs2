@@ -10,13 +10,17 @@ const test = require("node:test");
 const {
 	makeInputSchedule,
 	normalizeCheckpointState,
-	runHeadlessRom,
+	runHeadlessRom: runHeadlessRomWithBios,
 	validateCheckpoint
 } = require("../scripts/headless-runner.js");
 const {
 	parseArguments: parseBenchmarkArguments,
 	runBenchmark: runEmulatorBenchmark
 } = require("../scripts/emulator-benchmark.js");
+
+function runHeadlessRom(options) {
+	return runHeadlessRomWithBios({ ...options, directBoot: true });
+}
 
 function makeDiagnosticRom() {
 	const rom = Buffer.alloc(0x200);
@@ -248,8 +252,8 @@ test("headless runner executes ARM code and captures mode-3 VRAM colors", () => 
 
 test("headless runner defaults to emibios and accepts a BIOS override", () => {
 	const rom = makeDiagnosticRom();
-	const defaultRun = runHeadlessRom({ rom, frames: 3 });
-	const emibiosRun = runHeadlessRom({
+	const defaultRun = runHeadlessRomWithBios({ rom, frames: 3 });
+	const emibiosRun = runHeadlessRomWithBios({
 		rom,
 		frames: 3,
 		bios: fs.readFileSync(path.join(__dirname, "../resources/emibios.bin"))
@@ -471,6 +475,7 @@ test("headless runner CLI writes a full raw framebuffer", (t) => {
 			path.resolve(__dirname, "../scripts/headless-runner.js"),
 			"--rom", romPath,
 			"--frames", "2",
+			"--direct-boot",
 			"--output", outputPath
 		],
 		{ encoding: "utf8" }
@@ -498,6 +503,7 @@ test("headless runner CLI loads and exports raw SRAM files", (t) => {
 			path.resolve(__dirname, "../scripts/headless-runner.js"),
 			"--rom", romPath,
 			"--frames", "2",
+			"--direct-boot",
 			"--output", framePath,
 			"--save-input", inputSavePath,
 			"--save-output", outputSavePath

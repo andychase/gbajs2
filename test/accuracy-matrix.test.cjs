@@ -139,7 +139,12 @@ test("accuracy matrix reports independent audio-reference agreement without trea
 	const rom = makeLoopingRom();
 	const romPath = path.join(directory, "loop.gba");
 	const manifestPath = path.join(directory, "manifest.json");
-	const pcmHash = runHeadlessRom({ rom, frames: 1, captureAudio: true }).audio.pcmSha256;
+	const pcmHash = runHeadlessRom({
+		rom,
+		frames: 1,
+		captureAudio: true,
+		directBoot: true
+	}).audio.pcmSha256;
 	fs.writeFileSync(romPath, rom);
 	fs.writeFileSync(manifestPath, JSON.stringify({
 		tests: [
@@ -147,12 +152,14 @@ test("accuracy matrix reports independent audio-reference agreement without trea
 				id: "matching-audio-reference",
 				rom: "loop.gba",
 				frames: 1,
+				directBoot: true,
 				referenceAudioSha256: pcmHash
 			},
 			{
 				id: "different-audio-reference",
 				rom: "loop.gba",
 				frames: 1,
+				directBoot: true,
 				referenceAudioSha256: "0".repeat(64)
 			}
 		]
@@ -182,6 +189,7 @@ test("accuracy matrix reports mismatches and continues through the manifest", ()
 				id: "wrong-reference",
 				rom: "loop.gba",
 				frames: 1,
+				directBoot: true,
 				expectedFramebufferSha256: "0".repeat(64),
 				expectedAudioSha256: "0".repeat(64)
 			},
@@ -204,7 +212,7 @@ test("accuracy matrix separates canonical pass hashes from emulator agreement", 
 	const romPath = path.join(directory, "loop.gba");
 	const manifestPath = path.join(directory, "manifest.json");
 	const rom = makeLoopingRom();
-	const passHash = sha256(runHeadlessRom({ rom, frames: 1 }).framebuffer);
+	const passHash = sha256(runHeadlessRom({ rom, frames: 1, directBoot: true }).framebuffer);
 	fs.writeFileSync(romPath, rom);
 	fs.writeFileSync(manifestPath, JSON.stringify({
 		tests: [
@@ -212,6 +220,7 @@ test("accuracy matrix separates canonical pass hashes from emulator agreement", 
 				id: "canonical-pass-with-different-mgba-frame",
 				rom: "loop.gba",
 				frames: 1,
+				directBoot: true,
 				expectedFramebufferSha256: passHash,
 				referenceFramebufferSha256: "0".repeat(64),
 				reference: "mGBA capture with a known test failure"
@@ -220,6 +229,7 @@ test("accuracy matrix separates canonical pass hashes from emulator agreement", 
 				id: "reference-only",
 				rom: "loop.gba",
 				frames: 1,
+				directBoot: true,
 				referenceFramebufferSha256: passHash,
 				reference: "mGBA capture"
 			},
