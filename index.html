@@ -687,38 +687,38 @@
 					setGamepadProfileStatus('请先连接并选择要恢复的手柄。');
 					return Promise.resolve(false);
 				}
-			let confirmed;
-			try {
-				confirmed = window.gbajs2Confirm(
-					'恢复所选手柄的默认状态？该手柄的自定义映射和独立死区会清除；未知布局的按键将恢复为未映射。键盘和其他手柄配置不变。',
-					'恢复所选手柄'
-				);
-			} catch (error) {
-				setGamepadProfileStatus('无法打开确认窗口，手柄配置未更改。');
-				return Promise.resolve(false);
-			}
-			return Promise.resolve(confirmed).then(function (accepted) {
-				if (!accepted) {
-					setGamepadProfileStatus('已取消恢复；手柄配置未更改。');
-					return false;
+				let confirmed;
+				try {
+					confirmed = window.gbajs2Confirm(
+						'恢复所选手柄的默认状态？该手柄的自定义映射和独立死区会清除；未知布局的按键将恢复为未映射。键盘和其他手柄配置不变。',
+						'恢复所选手柄'
+					);
+				} catch (error) {
+					setGamepadProfileStatus('无法打开确认窗口，手柄配置未更改。');
+					return Promise.resolve(false);
 				}
-				if (
-					keypad.selectedGamepadProfileId !== profileId ||
-					!keypad.getGamepadByProfileId(profileId)
-				) {
-					setGamepadProfileStatus('所选手柄已变化，请重新选择后恢复。');
+				return Promise.resolve(confirmed).then(function (accepted) {
+					if (!accepted) {
+						setGamepadProfileStatus('已取消恢复；手柄配置未更改。');
+						return false;
+					}
+					if (
+						keypad.selectedGamepadProfileId !== profileId ||
+						!keypad.getGamepadByProfileId(profileId)
+					) {
+						setGamepadProfileStatus('所选手柄已变化，请重新选择后恢复。');
+						return false;
+					}
+					if (!keypad.resetGamepadProfile(profileId)) {
+						setGamepadProfileStatus('所选手柄已断开，配置未更改。');
+						return false;
+					}
+					setGamepadProfileStatus('已恢复所选手柄默认状态。');
+					return true;
+				}).catch(function (error) {
+					setGamepadProfileStatus('恢复手柄配置失败：' + (error.message || error));
 					return false;
-				}
-				if (!keypad.resetGamepadProfile(profileId)) {
-					setGamepadProfileStatus('所选手柄已断开，配置未更改。');
-					return false;
-				}
-				setGamepadProfileStatus('已恢复所选手柄默认状态。');
-				return true;
-			}).catch(function (error) {
-				setGamepadProfileStatus('恢复手柄配置失败：' + (error.message || error));
-				return false;
-			});
+				});
 			}
 
 			function restoreDefaultMappings() {
@@ -2496,7 +2496,7 @@
 								<div class="gamepad-profile-tools">
 									<button id="export-gamepad-profile" type="button" onclick="downloadSelectedGamepadProfile()" disabled>导出所选手柄配置</button>
 									<button id="import-gamepad-profile" type="button" onclick="document.getElementById('gamepad-profile-file').click()" disabled>导入手柄配置</button>
-					<button id="reset-gamepad-profile" type="button" onclick="resetSelectedGamepadProfile()" disabled>恢复所选手柄默认</button>
+							<button id="reset-gamepad-profile" type="button" onclick="resetSelectedGamepadProfile()" disabled>恢复所选手柄默认</button>
 									<input id="gamepad-profile-file" type="file" accept=".gbapad.json,application/json" onchange="restoreGamepadProfileFile(this.files[0]); this.value = '';" />
 									<p id="gamepad-profile-status" class="mapping-status" role="status" aria-live="polite">配置只包含按键映射与摇杆死区，不包含设备标识或键盘设置。</p>
 								</div>
