@@ -1,0 +1,127 @@
+{
+  "suite": "jsmolka/gba-tests",
+  "suiteCommit": "a7113b67e63f83a9b321696ddd7042ccfad6c881",
+  "canonicalReference": "cadfan/gba-accuracy-tests verified.json",
+  "canonicalReferenceCommit": "768f13816b2c138a84e0a661759b2713efde1efc",
+  "referenceMode": "HLE",
+  "referenceFrameCount": 1200,
+  "tests": [
+    {
+      "id": "jsmolka-arm",
+      "rom": "roms/jsmolka/arm/arm.gba",
+      "frames": 600,
+      "romSha256": "77ee88662552bdc885c1080c0172ff119d54db791bd73b21808cf1ff1fe5b40e",
+      "expectedFramebufferSha256": "59ce42abae9825c2d2579c5cd838e47d88be917e37ea36ff162d46fc5d0991e3",
+      "referenceFramebufferSha256": "77efc115df0487dc31385de2bb2a8d78f99e688e30b22fcd4250f904d43a1a28",
+      "reference": "mGBA HLE, upstream verified fail: Expected/known failure"
+    },
+    {
+      "id": "jsmolka-thumb",
+      "rom": "roms/jsmolka/thumb/thumb.gba",
+      "frames": 600,
+      "romSha256": "b5cb2291df4ab314b31c598acd9bff2ccfa0b38efff29daadfe97422ce369b67",
+      "expectedFramebufferSha256": "59ce42abae9825c2d2579c5cd838e47d88be917e37ea36ff162d46fc5d0991e3",
+      "referenceFramebufferSha256": "7783dfe85db38db2cada7f49dd81ff3fbc2b2620dd288b6c499849876dc904a6",
+      "reference": "mGBA HLE, upstream verified fail: Documented mgba HLE bug at jsmolka Thumb instruction-test #230"
+    },
+    {
+      "id": "jsmolka-bios",
+      "rom": "roms/jsmolka/bios/bios.gba",
+      "frames": 600,
+      "romSha256": "9d7b369fa1aa661ff03692b3d79c6f644b623d72983d0fc890e6d87a0409a3c9",
+      "expectedFramebufferSha256": "59ce42abae9825c2d2579c5cd838e47d88be917e37ea36ff162d46fc5d0991e3",
+      "referenceFramebufferSha256": "59ce42abae9825c2d2579c5cd838e47d88be917e37ea36ff162d46fc5d0991e3",
+      "reference": "mGBA HLE, upstream verified pass: mgba's HLE BIOS is the most complete in the field"
+    },
+    {
+      "id": "jsmolka-memory",
+      "rom": "roms/jsmolka/memory/memory.gba",
+      "frames": 600,
+      "romSha256": "21024fb6aae6343f5f0466dd54e3149de1fbeb23f78e7d85a015c983684d2f87",
+      "expectedFramebufferSha256": "59ce42abae9825c2d2579c5cd838e47d88be917e37ea36ff162d46fc5d0991e3",
+      "referenceFramebufferSha256": "59ce42abae9825c2d2579c5cd838e47d88be917e37ea36ff162d46fc5d0991e3",
+      "reference": "mGBA HLE, upstream verified pass: Matches canonical 'All tests passed' image"
+    },
+    {
+      "id": "jsmolka-nes",
+      "rom": "roms/jsmolka/nes/nes.gba",
+      "frames": 600,
+      "romSha256": "d990df112763087d0415b3785c1b4d31c0237794a704d0446fc5f5e474a44f98",
+      "expectedFramebufferSha256": "59ce42abae9825c2d2579c5cd838e47d88be917e37ea36ff162d46fc5d0991e3",
+      "referenceFramebufferSha256": "59ce42abae9825c2d2579c5cd838e47d88be917e37ea36ff162d46fc5d0991e3",
+      "reference": "mGBA HLE, upstream verified pass: Matches canonical 'All tests passed' image"
+    },
+    {
+      "id": "jsmolka-unsafe",
+      "rom": "roms/jsmolka/unsafe/unsafe.gba",
+      "frames": 600,
+      "romSha256": "bb727d59fa81915a5f5c609f4befb64872d3a3d830bc6ae0149e26410e648f85",
+      "expectedFramebufferSha256": "59ce42abae9825c2d2579c5cd838e47d88be917e37ea36ff162d46fc5d0991e3",
+      "referenceFramebufferSha256": "0d05936a83881705b1bd18d0ddc11e7bffee3b508110d566fb8cae9c60098cff",
+      "reference": "mGBA HLE, upstream verified fail: Fails at test 002"
+    },
+    {
+      "id": "jsmolka-flash128",
+      "rom": "roms/jsmolka/save/flash128.gba",
+      "frames": 600,
+      "romSha256": "9ac50e51d3ce4209dbdf85e472e70c067d5827e9af1bb3e707f6bd9059d5f0c6",
+      "expectedFramebufferSha256": "59ce42abae9825c2d2579c5cd838e47d88be917e37ea36ff162d46fc5d0991e3",
+      "referenceFramebufferSha256": "2e54969546f3cf0974f1eed275dc35583e2d234e4d68663e8058919b31208dd5",
+      "reference": "mGBA HLE, upstream verified fail: Different failure than NBA and skyemu"
+    },
+    {
+      "id": "jsmolka-flash64",
+      "rom": "roms/jsmolka/save/flash64.gba",
+      "frames": 600,
+      "romSha256": "7e2aa32e943aedde88bd750eadcdbf55152d3a1ec61385011b7f15cd85b07c02",
+      "expectedFramebufferSha256": "59ce42abae9825c2d2579c5cd838e47d88be917e37ea36ff162d46fc5d0991e3",
+      "referenceFramebufferSha256": "2e54969546f3cf0974f1eed275dc35583e2d234e4d68663e8058919b31208dd5",
+      "reference": "mGBA HLE, upstream verified fail: Same hash as mgba flash128 failure - mgba fails both flash sizes the same way"
+    },
+    {
+      "id": "jsmolka-sram",
+      "rom": "roms/jsmolka/save/sram.gba",
+      "frames": 600,
+      "romSha256": "a37ad99c31e3f805eb05a00e498b65bd78e6f43a0a139cd695bea1f88229af2c",
+      "expectedFramebufferSha256": "59ce42abae9825c2d2579c5cd838e47d88be917e37ea36ff162d46fc5d0991e3",
+      "referenceFramebufferSha256": "59ce42abae9825c2d2579c5cd838e47d88be917e37ea36ff162d46fc5d0991e3",
+      "reference": "mGBA HLE, upstream verified pass: Matches cable_club pass hash"
+    },
+    {
+      "id": "jsmolka-save-none",
+      "rom": "roms/jsmolka/save/none.gba",
+      "frames": 600,
+      "romSha256": "edb34ba6590d070c8a50cf0f3566b1e3cc679377b978224ff1b872d27f2b1630",
+      "expectedFramebufferSha256": "59ce42abae9825c2d2579c5cd838e47d88be917e37ea36ff162d46fc5d0991e3",
+      "referenceFramebufferSha256": "59ce42abae9825c2d2579c5cd838e47d88be917e37ea36ff162d46fc5d0991e3",
+      "reference": "mGBA HLE, upstream verified pass: "
+    },
+    {
+      "id": "jsmolka-ppu-hello",
+      "rom": "roms/jsmolka/ppu/hello.gba",
+      "frames": 600,
+      "romSha256": "38aed48b67bc0f701e8aa222b0c3334bd306bd29888707bb7224d81f5576c264",
+      "expectedFramebufferSha256": "56cd131fb3915fe7e410be228a8c09e99132064799f148583636ca75745bedf7",
+      "referenceFramebufferSha256": "56cd131fb3915fe7e410be228a8c09e99132064799f148583636ca75745bedf7",
+      "reference": "mGBA HLE, upstream verified pass: 4-way consensus"
+    },
+    {
+      "id": "jsmolka-ppu-shades",
+      "rom": "roms/jsmolka/ppu/shades.gba",
+      "frames": 600,
+      "romSha256": "127ce348f17e4d5fd8a0821a7af757eda6109c66c9f7b8f7d1e0fa31831b407d",
+      "expectedFramebufferSha256": "da5336215e6c56d30146c42d81ad828a819214c307682903a5bcc87be8c0538e",
+      "referenceFramebufferSha256": "da5336215e6c56d30146c42d81ad828a819214c307682903a5bcc87be8c0538e",
+      "reference": "mGBA HLE, upstream verified pass: 4-way consensus"
+    },
+    {
+      "id": "jsmolka-ppu-stripes",
+      "rom": "roms/jsmolka/ppu/stripes.gba",
+      "frames": 600,
+      "romSha256": "80d6cc05b5f289b9a2392621fc245270f08e9f0d77fd33982120cef240f5a504",
+      "expectedFramebufferSha256": "4600c4f2749300b40f34dea969165d4d08d652543620076fb5cae249426f238d",
+      "referenceFramebufferSha256": "4600c4f2749300b40f34dea969165d4d08d652543620076fb5cae249426f238d",
+      "reference": "mGBA HLE, upstream verified pass: 3-way consensus with cable_club and NBA"
+    }
+  ]
+}

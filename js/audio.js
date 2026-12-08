@@ -1,9 +1,22 @@
+var gameBoyAdvanceAudioScriptURL =
+	typeof document !== "undefined" && document.currentScript
+		? document.currentScript.src
+		: "";
+
 class GameBoyAdvanceAudio {
 	constructor() {
-		window.AudioContext = window.AudioContext || window.webkitAudioContext;
-		if (window.AudioContext) {
-			var self = this;
-			this.context = new AudioContext();
+		this.context = null;
+		try {
+			window.AudioContext = window.AudioContext || window.webkitAudioContext;
+			if (window.AudioContext) {
+				this.context = new window.AudioContext();
+			}
+		} catch (error) {
+			// Audio is optional. A browser may expose Web Audio but fail to create
+			// a context because of device, policy, or resource limits.
+			this.context = null;
+		}
+		if (this.context) {
 			this.bufferSize = 0;
 			this.bufferSize = 4096;
 			// SOUNDBIAS can raise the emulated PWM rate to 262.144 kHz. Size
@@ -24,18 +37,16 @@ class GameBoyAdvanceAudio {
 				new Float32Array(this.maxSamples)
 			];
 			this.sampleMask = this.maxSamples - 1;
-			if (this.context.createScriptProcessor) {
-				this.jsAudio = this.context.createScriptProcessor(
-					this.bufferSize
-				);
-			} else {
-				this.jsAudio = this.context.createJavaScriptNode(
-					this.bufferSize
-				);
-			}
-			this.jsAudio.onaudioprocess = function (e) {
-				self.audioProcess(e);
-			};
+			this.audioNode = null;
+			this.workletNode = null;
+			this.jsAudio = null;
+			this.audioWorkletPromise = null;
+			this.audioConnected = false;
+			this.audioPaused = false;
+			this.workletGeneration = 0;
+			this.workletReadPointer = 0;
+			this.workletWaitingForData = false;
+			this.workletRequestedSamples = 0;
 		} else {
 			this.context = null;
 		}
@@ -46,6 +57,12 @@ class GameBoyAdvanceAudio {
 		this.SOUND_MAX = 0x400;
 		this.FIFO_MAX = 0x200;
 		this.PSG_MAX = 0x080;
+		this.dmaA = 1;
+		this.dmaB = 2;
+
+		if (this.context) {
+			this.initializeAudioOutput();
+		}
 	}
 	clear() {
 		this.fifoA = [];
@@ -60,11 +77,7 @@ class GameBoyAdvanceAudio {
 		this.fifoBSample = 0;
 
 		this.enabled = false;
-		if (this.context) {
-			try {
-				this.jsAudio.disconnect(this.context.destination);
-			} catch (e) {}
-		}
+		this.disconnectAudioOutput();
 
 		this.enableChannelA = false;
 		this.enableChannelB = false;
@@ -85,8 +98,8 @@ class GameBoyAdvanceAudio {
 		this.enabledLeft = 0;
 		this.enabledRight = 0;
 
-		this.dmaA = -1;
-		this.dmaB = -1;
+		this.dmaA = 1;
+		this.dmaB = 2;
 		this.soundTimerA = 0;
 		this.soundTimerB = 0;
 
@@ -166,6 +179,257 @@ class GameBoyAdvanceAudio {
 		this.writeSquareChannelFC(0, 0);
 		this.writeSquareChannelFC(1, 0);
 		this.writeChannel4FC(0);
+		this.resetWorkletQueue();
+	}
+	get masterEnable() {
+		return this._masterEnable !== false;
+	}
+	set masterEnable(enabled) {
+		var wasEnabled = this.masterEnable;
+		this._masterEnable = !!enabled;
+		if (this.workletNode) {
+			// Muting discards queued output so unmuting does not replay stale audio.
+			this.workletReadPointer = this.samplePointer;
+			this.workletWaitingForData = false;
+			this.workletRequestedSamples = 0;
+			this.sendWorkletMessage({
+				type: "enabled",
+				enabled: this._masterEnable,
+				generation: this.workletGeneration,
+				ratio: this.resampleRatio
+			});
+		} else if (wasEnabled !== this._masterEnable) {
+			// ScriptProcessor output does not consume the ring while muted. Resume
+			// at the current producer position instead of replaying overwritten audio.
+			this.outputPointer = this.samplePointer;
+		}
+	}
+	setEnabled(enabled) {
+		this.masterEnable = enabled;
+		if (
+			!this.context ||
+			this.context.state === "running" ||
+			typeof this.context.resume !== "function"
+		) {
+			return;
+		}
+		try {
+			var resume = this.context.resume();
+			if (resume && typeof resume.catch === "function") {
+				resume.catch(function () {
+					// Audio playback can remain blocked by the browser's user-gesture policy.
+				});
+			}
+		} catch (error) {
+			// Audio startup failures must not interrupt emulation or input.
+		}
+	}
+	initializeAudioOutput() {
+		if (
+			this.context.audioWorklet &&
+			typeof window.AudioWorkletNode === "function"
+		) {
+			var moduleURL = "js/audio-worklet.js";
+			try {
+				if (gameBoyAdvanceAudioScriptURL) {
+					moduleURL = new URL(
+						"audio-worklet.js",
+						gameBoyAdvanceAudioScriptURL
+					).toString();
+				}
+				var self = this;
+				this.audioWorkletPromise = this.context.audioWorklet
+					.addModule(moduleURL)
+					.then(function () {
+						self.workletNode = new window.AudioWorkletNode(
+							self.context,
+							"gba-audio-processor",
+							{
+								numberOfInputs: 0,
+								numberOfOutputs: 1,
+								outputChannelCount: [2]
+							}
+						);
+						self.audioNode = self.workletNode;
+						self.workletNode.addEventListener(
+							"processorerror",
+							function () {
+								self.fallbackFromAudioWorklet();
+							}
+						);
+						self.workletNode.port.onmessage = function (event) {
+							self.handleAudioWorkletMessage(event.data);
+						};
+						self.resetWorkletQueue();
+						self.connectAudioOutput();
+					})
+					.catch(function () {
+						self.initializeScriptProcessor();
+					});
+				return;
+			} catch (error) {
+				// Fall back to ScriptProcessorNode if worklet setup is unavailable.
+			}
+		}
+		this.initializeScriptProcessor();
+	}
+	fallbackFromAudioWorklet() {
+		var failedNode = this.workletNode;
+		if (!failedNode) {
+			return;
+		}
+		this.disconnectAudioOutput();
+		this.workletNode = null;
+		this.audioNode = null;
+		this.workletWaitingForData = false;
+		this.workletRequestedSamples = 0;
+		this.outputPointer = this.samplePointer;
+		try {
+			failedNode.port.close();
+		} catch (error) {
+			// Closing a failed worklet port is best-effort.
+		}
+		this.initializeScriptProcessor();
+	}
+	sendWorkletMessage(message, transfer) {
+		if (!this.workletNode) {
+			return false;
+		}
+		try {
+			this.workletNode.port.postMessage(message, transfer || []);
+			return true;
+		} catch (error) {
+			this.fallbackFromAudioWorklet();
+			return false;
+		}
+	}
+	initializeScriptProcessor() {
+		if (this.audioNode || !this.context) {
+			return;
+		}
+		var createProcessor =
+			this.context.createScriptProcessor ||
+			this.context.createJavaScriptNode;
+		if (!createProcessor) {
+			return;
+		}
+		var self = this;
+		try {
+			this.jsAudio = createProcessor.call(this.context, this.bufferSize, 0, 2);
+		} catch (error) {
+			// Audio output is optional; unavailable legacy nodes must not reject
+			// the asynchronous Worklet fallback or stop emulation startup.
+			this.jsAudio = null;
+			return;
+		}
+		if (!this.jsAudio) {
+			return;
+		}
+		this.jsAudio.onaudioprocess = function (event) {
+			self.audioProcess(event);
+		};
+		this.audioNode = this.jsAudio;
+		this.connectAudioOutput();
+	}
+	connectAudioOutput() {
+		if (
+			!this.audioNode ||
+			this.audioConnected ||
+			!this.enabled ||
+			this.audioPaused
+		) {
+			return;
+		}
+		try {
+			this.audioNode.connect(this.context.destination);
+			this.audioConnected = true;
+		} catch (error) {
+			// A failed Worklet graph must fall back instead of leaving sound silent.
+			if (this.workletNode && this.audioNode === this.workletNode) {
+				this.fallbackFromAudioWorklet();
+			}
+		}
+	}
+	disconnectAudioOutput() {
+		if (!this.audioNode || !this.audioConnected) {
+			return;
+		}
+		try {
+			this.audioNode.disconnect(this.context.destination);
+		} catch (error) {
+			// The node may already have been disconnected by the browser.
+		}
+		this.audioConnected = false;
+	}
+	resetWorkletQueue() {
+		if (!this.workletNode) {
+			return;
+		}
+		this.workletReadPointer = this.samplePointer;
+		this.workletWaitingForData = false;
+		this.workletRequestedSamples = 0;
+		++this.workletGeneration;
+		this.sendWorkletMessage({
+			type: "reset",
+			generation: this.workletGeneration,
+			enabled: this.masterEnable,
+			ratio: this.resampleRatio
+		});
+	}
+	handleAudioWorkletMessage(message) {
+		if (
+			!this.workletNode ||
+			!message ||
+			message.type !== "need-data" ||
+			message.generation !== this.workletGeneration
+		) {
+			return;
+		}
+		this.workletWaitingForData = true;
+		this.workletRequestedSamples = Math.max(
+			this.workletRequestedSamples,
+			Math.max(1, message.minSamples | 0)
+		);
+		this.flushWorkletSamples();
+	}
+	flushWorkletSamples() {
+		if (
+			!this.workletNode ||
+			!this.workletWaitingForData ||
+			!this.masterEnable
+		) {
+			return;
+		}
+		var available =
+			(this.samplePointer - this.workletReadPointer) & this.sampleMask;
+		var count = Math.min(available, this.workletRequestedSamples);
+		if (!count) {
+			// The emulator produces audio in frame-sized bursts. Keep the
+			// worklet request pending and answer it after the next frame instead
+			// of sending empty messages on every audio callback.
+			return;
+		}
+		var left = new Float32Array(count);
+		var right = new Float32Array(count);
+		var pointer = this.workletReadPointer;
+		for (var i = 0; i < count; ++i) {
+			left[i] = this.buffers[0][pointer];
+			right[i] = this.buffers[1][pointer];
+			pointer = (pointer + 1) & this.sampleMask;
+		}
+		this.workletReadPointer = pointer;
+		this.workletWaitingForData = false;
+		this.workletRequestedSamples = 0;
+		this.sendWorkletMessage(
+			{
+				type: "samples",
+				generation: this.workletGeneration,
+				ratio: this.resampleRatio,
+				left: left,
+				right: right
+			},
+			[left.buffer, right.buffer]
+		);
 	}
 	freeze() {
 		return {
@@ -180,7 +444,9 @@ class GameBoyAdvanceAudio {
 			fifoAWriteBuffer: (this.fifoAWriteBuffer || []).slice(),
 			fifoBWriteBuffer: (this.fifoBWriteBuffer || []).slice(),
 			fifoAWriteIndex: this.fifoAWriteIndex || 0,
-			fifoBWriteIndex: this.fifoBWriteIndex || 0
+			fifoBWriteIndex: this.fifoBWriteIndex || 0,
+			dmaA: this.dmaA,
+			dmaB: this.dmaB
 		};
 	}
 	defrost(frost, soundBias) {
@@ -201,6 +467,8 @@ class GameBoyAdvanceAudio {
 		}
 		this.fifoAWriteIndex = (frost.fifoAWriteIndex || 0) & 7;
 		this.fifoBWriteIndex = (frost.fifoBWriteIndex || 0) & 7;
+		this.dmaA = Number.isInteger(frost.dmaA) ? frost.dmaA : 1;
+		this.dmaB = Number.isInteger(frost.dmaB) ? frost.dmaB : 2;
 		if (soundBias === undefined) {
 			soundBias = frost.soundBias;
 		}
@@ -214,17 +482,22 @@ class GameBoyAdvanceAudio {
 		this.resampleRatio = this.context
 			? this.sampleRate / this.context.sampleRate
 			: 1;
+		if (this.workletNode) {
+			this.sendWorkletMessage({
+				type: "ratio",
+				generation: this.workletGeneration,
+				ratio: this.resampleRatio
+			});
+		}
 	}
 	pause(paused) {
 		if (this.context) {
 			if (paused) {
-				try {
-					this.jsAudio.disconnect(this.context.destination);
-				} catch (e) {
-					// Sigh
-				}
-			} else if (this.enabled) {
-				this.jsAudio.connect(this.context.destination);
+				this.audioPaused = true;
+				this.disconnectAudioOutput();
+			} else {
+				this.audioPaused = false;
+				this.connectAudioOutput();
 			}
 		}
 	}
@@ -318,11 +591,26 @@ class GameBoyAdvanceAudio {
 			}
 
 			if (cycles >= this.nextSample) {
-				this.sample();
-				this.nextSample += this.sampleInterval;
+				if ((!this.buffers || !this.masterEnable) && this.sampleInterval > 0) {
+					// With no consumer, samples have no waveform side effects. Skip all
+					// due slots at once while keeping the ring and clock in sync; channel
+					// and FIFO events above still run at their own times.
+					var samples =
+						Math.floor(
+							(cycles - this.nextSample) / this.sampleInterval
+						) + 1;
+					this.samplePointer =
+						(this.samplePointer + samples) & this.sampleMask;
+					this.nextSample += samples * this.sampleInterval;
+				} else {
+					this.sample();
+					this.nextSample += this.sampleInterval;
+				}
 			}
 
-			this.nextEvent = Math.ceil(this.nextEvent);
+			if (this.nextEvent % 1) {
+				this.nextEvent = Math.ceil(this.nextEvent);
+			}
 		}
 	}
 	clockChannel4() {
@@ -335,7 +623,23 @@ class GameBoyAdvanceAudio {
 		return channel.lfsr & 1;
 	}
 	writeEnable(value) {
-		this.enabled = !!value;
+		var enabled = !!value;
+		if (this.enabled && enabled) {
+			// mGBA samples the current audio state before applying SOUNDCNT_X.
+			// Rewriting the enabled bit must not restart the sample clock.
+			this.updateTimers();
+			this.core.irq.pollNextEvent();
+			if (this.context) {
+				this.connectAudioOutput();
+			}
+			return;
+		}
+		if (this.enabled) {
+			// Finish samples and channel events under the old state before turning
+			// the sound circuit off.
+			this.updateTimers();
+		}
+		this.enabled = enabled;
 		this.nextEvent = this.cpu.cycles;
 		this.nextSample = this.nextEvent;
 		this.updateTimers();
@@ -365,11 +669,9 @@ class GameBoyAdvanceAudio {
 		this.core.irq.pollNextEvent();
 		if (this.context) {
 			if (value) {
-				this.jsAudio.connect(this.context.destination);
+				this.connectAudioOutput();
 			} else {
-				try {
-					this.jsAudio.disconnect(this.context.destination);
-				} catch (e) {}
+				this.disconnectAudioOutput();
 			}
 		}
 	}
@@ -458,6 +760,13 @@ class GameBoyAdvanceAudio {
 		this.resampleRatio = this.context
 			? this.sampleRate / this.context.sampleRate
 			: 1;
+		if (this.workletNode) {
+			this.sendWorkletMessage({
+				type: "ratio",
+				generation: this.workletGeneration,
+				ratio: this.resampleRatio
+			});
+		}
 		if (this.enabled) {
 			this.nextSample = lastSampleCycle + this.sampleInterval;
 			this.updateTimers();
@@ -493,10 +802,10 @@ class GameBoyAdvanceAudio {
 		this.enableChannelA = value & 0x0300;
 		this.soundTimerA = value & 0x0400;
 		if (value & 0x0800) {
+			// Reset the queued FIFO words and their write cursor. The active
+			// playback word and its current DAC sample finish normally.
 			this.fifoA = [];
 			this.fifoAWriteIndex = 0;
-			this.fifoAInternal = [];
-			this.fifoASample = 0;
 		}
 		this.enableRightChannelB = value & 0x1000;
 		this.enableLeftChannelB = value & 0x2000;
@@ -505,8 +814,6 @@ class GameBoyAdvanceAudio {
 		if (value & 0x8000) {
 			this.fifoB = [];
 			this.fifoBWriteIndex = 0;
-			this.fifoBInternal = [];
-			this.fifoBSample = 0;
 		}
 	}
 	resetSquareChannel(channel) {
@@ -773,6 +1080,18 @@ class GameBoyAdvanceAudio {
 	appendToFifoB(value, byteOffset, byteWidth) {
 		this.appendToFifo("B", value, byteOffset, byteWidth);
 	}
+	applySoundBias(sample) {
+		// The GBA adds SOUNDBIAS to the signed mixer output, then clips it to
+		// the 10-bit PWM input range before converting it to audio output.
+		var bias = this.soundBias === undefined ? 0x200 : this.soundBias & 0x3fe;
+		sample += bias;
+		if (sample >= 0x400) {
+			sample = 0x3ff;
+		} else if (sample < 0) {
+			sample = 0;
+		}
+		return sample - bias;
+	}
 	appendToFifo(channel, value, byteOffset, byteWidth) {
 		var suffix = channel == "A" ? "A" : "B";
 		var fifo = this["fifo" + suffix];
@@ -816,16 +1135,15 @@ class GameBoyAdvanceAudio {
 			fifo.push(signedSample / 0x80000000);
 		}
 	}
-	fifoDma(number, fifoRegister) {
-		if (number < 0) {
+	fifoDma(number) {
+		if (number !== 1 && number !== 2) {
 			return null;
 		}
 		var dma = this.core.irq.dma[number];
 		if (
 			!dma ||
 			!dma.enable ||
-			dma.timing != this.cpu.mmu.DMA_TIMING_CUSTOM ||
-			dma.dest != (this.cpu.mmu.BASE_IO | fifoRegister)
+			dma.timing != this.cpu.mmu.DMA_TIMING_CUSTOM
 		) {
 			return null;
 		}
@@ -841,12 +1159,10 @@ class GameBoyAdvanceAudio {
 		// into that internal buffer. Four of the seven usable FIFO slots must be
 		// empty, so three queued words (12 samples) is the low-water mark.
 		if (fifo.length <= 12 && this.dmaA >= 0) {
-			var dma = this.fifoDma(this.dmaA, this.cpu.irq.io.FIFO_A_LO);
+			var dma = this.fifoDma(this.dmaA);
 			if (dma) {
 				dma.nextCount = 4;
 				this.core.mmu.serviceDma(this.dmaA, dma);
-			} else {
-				this.dmaA = -1;
 			}
 		}
 		if (!internal.length && fifo.length) {
@@ -862,12 +1178,10 @@ class GameBoyAdvanceAudio {
 		var fifo = this.fifoB || (this.fifoB = []);
 		var internal = this.fifoBInternal || (this.fifoBInternal = []);
 		if (fifo.length <= 12 && this.dmaB >= 0) {
-			var dma = this.fifoDma(this.dmaB, this.cpu.irq.io.FIFO_B_LO);
+			var dma = this.fifoDma(this.dmaB);
 			if (dma) {
 				dma.nextCount = 4;
 				this.core.mmu.serviceDma(this.dmaB, dma);
-			} else {
-				this.dmaB = -1;
 			}
 		}
 		if (!internal.length && fifo.length) {
@@ -880,89 +1194,105 @@ class GameBoyAdvanceAudio {
 		}
 	}
 	scheduleFIFODma(number, info) {
-		// A DMA channel can feed only the FIFO selected by its current
-		// destination. Drop any previous association before reusing the channel.
-		if (this.dmaA == number) {
-			this.dmaA = -1;
+		if (number !== 1 && number !== 2) {
+			return;
 		}
-		if (this.dmaB == number) {
-			this.dmaB = -1;
-		}
+		// FIFO request DMAs always move four 32-bit units and keep the
+		// programmed destination. That destination can be used for DMA-based
+		// timing/interrupts even when it is not a sound FIFO register.
+		info.dstControl = this.cpu.mmu.DMA_FIXED;
+		info.width = 4;
+
+		// DMA1/2 are the default request sources for channels A/B. A FIFO
+		// destination explicitly moves a channel to that FIFO; an unrelated
+		// destination leaves its existing request source in place.
 		switch (info.dest) {
 			case this.cpu.mmu.BASE_IO | this.cpu.irq.io.FIFO_A_LO:
-				info.dstControl = 2;
-				// FIFO requests always transfer four 32-bit words, regardless of
-				// the transfer width programmed in DMA CNT_HI.
-				info.width = 4;
+				if (this.dmaB === number) {
+					this.dmaB = -1;
+				}
+				if (this.dmaA !== number) {
+					this.dmaA = -1;
+				}
 				this.dmaA = number;
 				break;
 			case this.cpu.mmu.BASE_IO | this.cpu.irq.io.FIFO_B_LO:
-				info.dstControl = 2;
-				info.width = 4;
+				if (this.dmaA === number) {
+					this.dmaA = -1;
+				}
+				if (this.dmaB !== number) {
+					this.dmaB = -1;
+				}
 				this.dmaB = number;
-				break;
-			default:
-				this.core.WARN(
-					"Tried to schedule FIFO DMA for non-FIFO destination"
-				);
 				break;
 		}
 	}
 	sample() {
+		if (!this.buffers || !this.masterEnable) {
+			// Without an output consumer, mixing is wasted work. Keep advancing the
+			// producer position so unmuting starts from current audio time.
+			this.samplePointer = (this.samplePointer + 1) & this.sampleMask;
+			return;
+		}
+
 		var sampleLeft = 0;
 		var sampleRight = 0;
 		var sample;
 		var channel;
+		var enabledLeft = this.enabledLeft;
+		var enabledRight = this.enabledRight;
 
-		channel = this.squareChannels[0];
-		if (channel.playing) {
-			sample = channel.sample * this.soundRatio * this.PSG_MAX;
-			if (this.enabledLeft & 0x1) {
-				sampleLeft += sample;
+		if (enabledLeft || enabledRight) {
+			channel = this.squareChannels[0];
+			if (channel.playing) {
+				sample = channel.sample * this.soundRatio * this.PSG_MAX;
+				if (enabledLeft & 0x1) {
+					sampleLeft += sample;
+				}
+				if (enabledRight & 0x1) {
+					sampleRight += sample;
+				}
 			}
-			if (this.enabledRight & 0x1) {
-				sampleRight += sample;
-			}
-		}
 
-		channel = this.squareChannels[1];
-		if (channel.playing) {
-			sample = channel.sample * this.soundRatio * this.PSG_MAX;
-			if (this.enabledLeft & 0x2) {
-				sampleLeft += sample;
+			channel = this.squareChannels[1];
+			if (channel.playing) {
+				sample = channel.sample * this.soundRatio * this.PSG_MAX;
+				if (enabledLeft & 0x2) {
+					sampleLeft += sample;
+				}
+				if (enabledRight & 0x2) {
+					sampleRight += sample;
+				}
 			}
-			if (this.enabledRight & 0x2) {
-				sampleRight += sample;
-			}
-		}
 
-		if (this.playingChannel3) {
-			sample =
-				this.channel3Sample *
-				this.soundRatio *
-				this.channel3Volume *
-				this.PSG_MAX;
-			if (this.enabledLeft & 0x4) {
-				sampleLeft += sample;
+			if (this.playingChannel3) {
+				sample =
+					this.channel3Sample *
+					this.soundRatio *
+					this.channel3Volume *
+					this.PSG_MAX;
+				if (enabledLeft & 0x4) {
+					sampleLeft += sample;
+				}
+				if (enabledRight & 0x4) {
+					sampleRight += sample;
+				}
 			}
-			if (this.enabledRight & 0x4) {
-				sampleRight += sample;
-			}
-		}
 
-		if (this.playingChannel4) {
-			sample = this.channel4.sample * this.soundRatio * this.PSG_MAX;
-			if (this.enabledLeft & 0x8) {
-				sampleLeft += sample;
+			if (this.playingChannel4) {
+				sample = this.channel4.sample * this.soundRatio * this.PSG_MAX;
+				if (enabledLeft & 0x8) {
+					sampleLeft += sample;
+				}
+				if (enabledRight & 0x8) {
+					sampleRight += sample;
+				}
 			}
-			if (this.enabledRight & 0x8) {
-				sampleRight += sample;
-			}
+
+			// SOUNDCNT_L applies only to the PSG mix; Direct Sound bypasses it.
+			sampleLeft *= this.masterVolumeLeft + 1;
+			sampleRight *= this.masterVolumeRight + 1;
 		}
-		// SOUNDCNT_L applies independently to the PSG mix; Direct Sound is
-		// controlled by SOUNDCNT_H and must bypass these volume multipliers.
-		sampleLeft *= this.masterVolumeLeft + 1;
-		sampleRight *= this.masterVolumeRight + 1;
 
 		if (this.enableChannelA) {
 			sample = this.fifoASample * this.FIFO_MAX * this.ratioChannelA;
@@ -985,14 +1315,14 @@ class GameBoyAdvanceAudio {
 		}
 
 		var samplePointer = this.samplePointer;
+		sampleLeft = this.applySoundBias(sampleLeft);
+		sampleRight = this.applySoundBias(sampleRight);
 		sampleLeft *= this.masterVolume / this.SOUND_MAX;
 		sampleLeft = Math.max(Math.min(sampleLeft, 1), -1);
 		sampleRight *= this.masterVolume / this.SOUND_MAX;
 		sampleRight = Math.max(Math.min(sampleRight, 1), -1);
-		if (this.buffers) {
-			this.buffers[0][samplePointer] = sampleLeft;
-			this.buffers[1][samplePointer] = sampleRight;
-		}
+		this.buffers[0][samplePointer] = sampleLeft;
+		this.buffers[1][samplePointer] = sampleRight;
 		this.samplePointer = (samplePointer + 1) & this.sampleMask;
 	}
 	audioProcess(audioProcessingEvent) {

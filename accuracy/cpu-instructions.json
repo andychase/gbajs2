@@ -1,0 +1,304 @@
+{
+  "suite": "FuzzARM + ARMWrestler CPU instructions",
+  "canonicalReference": "cadfan/gba-accuracy-tests verified.json",
+  "canonicalReferenceCommit": "768f13816b2c138a84e0a661759b2713efde1efc",
+  "tests": [
+    {
+      "id": "fuzzarm-arm",
+      "rom": "roms/fuzzarm/ARM_Any.gba",
+      "frames": 2009,
+      "romSha256": "5db4e020a61a0760043cb66b7149fa1777501080dbfc1b956c9600d44a4500f5",
+      "expectedFramebufferSha256": "f4c0fe5cebba30e254f1d86abc3329915b47305cf9a5a80cb10e9d42d6ab8194",
+      "referenceFramebufferSha256": "f4c0fe5cebba30e254f1d86abc3329915b47305cf9a5a80cb10e9d42d6ab8194",
+      "reference": "mGBA HLE, upstream verified end-of-testing screen at 30,000 frames",
+      "source": "DenSinH/FuzzARM",
+      "sourceCommit": "a675329cd57da48e3e406216ba2d79dd7e09ee20"
+    },
+    {
+      "id": "fuzzarm-thumb",
+      "rom": "roms/fuzzarm/THUMB_Any.gba",
+      "frames": 2009,
+      "romSha256": "c89d9e0894d9ef5af5de6bf7819b32383acad535ec5ab8c7e5b4f6278dff34f6",
+      "expectedFramebufferSha256": "f4c0fe5cebba30e254f1d86abc3329915b47305cf9a5a80cb10e9d42d6ab8194",
+      "referenceFramebufferSha256": "f4c0fe5cebba30e254f1d86abc3329915b47305cf9a5a80cb10e9d42d6ab8194",
+      "reference": "mGBA HLE, upstream verified end-of-testing screen at 30,000 frames",
+      "source": "DenSinH/FuzzARM",
+      "sourceCommit": "a675329cd57da48e3e406216ba2d79dd7e09ee20"
+    },
+    {
+      "id": "fuzzarm-mixed",
+      "rom": "roms/fuzzarm/FuzzARM.gba",
+      "frames": 2009,
+      "romSha256": "266e3d4f1dc231aadf9d296b13897cdc0de4c3cef73cf0c83806c0cef3422269",
+      "expectedFramebufferSha256": "f4c0fe5cebba30e254f1d86abc3329915b47305cf9a5a80cb10e9d42d6ab8194",
+      "referenceFramebufferSha256": "f4c0fe5cebba30e254f1d86abc3329915b47305cf9a5a80cb10e9d42d6ab8194",
+      "reference": "mGBA HLE, upstream verified end-of-testing screen at 30,000 frames",
+      "source": "DenSinH/FuzzARM",
+      "sourceCommit": "a675329cd57da48e3e406216ba2d79dd7e09ee20"
+    },
+    {
+      "id": "armwrestler-arm-alu",
+      "rom": "roms/armwrestler/armwrestler-gba-fixed.gba",
+      "frames": 500,
+      "romSha256": "9f08d807c03ef296d38ef73e9b827a3d8c77cead9ced44b07d64c10f5f7d0746",
+      "inputs": [
+        {
+          "frame": 100,
+          "buttons": [
+            "START"
+          ]
+        }
+      ],
+      "expectedFramebufferSha256": "9e47b1706279d4c941e8a7d425d41c46438c022ee69c617744ab56ebef1b417a",
+      "referenceFramebufferSha256": "9e47b1706279d4c941e8a7d425d41c46438c022ee69c617744ab56ebef1b417a",
+      "reference": "mGBA HLE, upstream verified pass screen at 500 frames",
+      "source": "destoer/armwrestler-gba-fixed",
+      "sourceCommit": "802e55ad61b421f4bbbc6f74f96aa4e5df4d630f"
+    },
+    {
+      "id": "armwrestler-arm-ldr-str",
+      "rom": "roms/armwrestler/armwrestler-gba-fixed.gba",
+      "frames": 500,
+      "romSha256": "9f08d807c03ef296d38ef73e9b827a3d8c77cead9ced44b07d64c10f5f7d0746",
+      "inputs": [
+        {
+          "frame": 100,
+          "buttons": [
+            "DOWN"
+          ]
+        },
+        {
+          "frame": 110,
+          "buttons": []
+        },
+        {
+          "frame": 120,
+          "buttons": [
+            "START"
+          ]
+        }
+      ],
+      "expectedFramebufferSha256": "23f7012c6143e919c483e66a49907ea2d6243d6c5399d586d46289be572d5fad",
+      "referenceFramebufferSha256": "23f7012c6143e919c483e66a49907ea2d6243d6c5399d586d46289be572d5fad",
+      "reference": "mGBA HLE, upstream verified pass screen at 500 frames",
+      "source": "destoer/armwrestler-gba-fixed",
+      "sourceCommit": "802e55ad61b421f4bbbc6f74f96aa4e5df4d630f"
+    },
+    {
+      "id": "armwrestler-arm-ldm-stm",
+      "rom": "roms/armwrestler/armwrestler-gba-fixed.gba",
+      "frames": 500,
+      "romSha256": "9f08d807c03ef296d38ef73e9b827a3d8c77cead9ced44b07d64c10f5f7d0746",
+      "inputs": [
+        {
+          "frame": 100,
+          "buttons": [
+            "DOWN"
+          ]
+        },
+        {
+          "frame": 110,
+          "buttons": []
+        },
+        {
+          "frame": 120,
+          "buttons": [
+            "DOWN"
+          ]
+        },
+        {
+          "frame": 130,
+          "buttons": []
+        },
+        {
+          "frame": 140,
+          "buttons": [
+            "START"
+          ]
+        }
+      ],
+      "expectedFramebufferSha256": "d98cdf5668d3308ab1c992302e5a599451a276ed059e784de1fd763d95774c69",
+      "referenceFramebufferSha256": "d98cdf5668d3308ab1c992302e5a599451a276ed059e784de1fd763d95774c69",
+      "reference": "mGBA HLE, upstream verified pass screen at 500 frames",
+      "source": "destoer/armwrestler-gba-fixed",
+      "sourceCommit": "802e55ad61b421f4bbbc6f74f96aa4e5df4d630f"
+    },
+    {
+      "id": "armwrestler-thumb-alu",
+      "rom": "roms/armwrestler/armwrestler-gba-fixed.gba",
+      "frames": 500,
+      "romSha256": "9f08d807c03ef296d38ef73e9b827a3d8c77cead9ced44b07d64c10f5f7d0746",
+      "inputs": [
+        {
+          "frame": 100,
+          "buttons": [
+            "DOWN"
+          ]
+        },
+        {
+          "frame": 110,
+          "buttons": []
+        },
+        {
+          "frame": 120,
+          "buttons": [
+            "DOWN"
+          ]
+        },
+        {
+          "frame": 130,
+          "buttons": []
+        },
+        {
+          "frame": 140,
+          "buttons": [
+            "DOWN"
+          ]
+        },
+        {
+          "frame": 150,
+          "buttons": []
+        },
+        {
+          "frame": 160,
+          "buttons": [
+            "START"
+          ]
+        }
+      ],
+      "expectedFramebufferSha256": "2a0081186186d0525fe30780be9695ed4582965dc1406b0f70c256b18cb05721",
+      "referenceFramebufferSha256": "2a0081186186d0525fe30780be9695ed4582965dc1406b0f70c256b18cb05721",
+      "reference": "mGBA HLE, upstream verified pass screen at 500 frames",
+      "source": "destoer/armwrestler-gba-fixed",
+      "sourceCommit": "802e55ad61b421f4bbbc6f74f96aa4e5df4d630f"
+    },
+    {
+      "id": "armwrestler-thumb-ldr-str",
+      "rom": "roms/armwrestler/armwrestler-gba-fixed.gba",
+      "frames": 500,
+      "romSha256": "9f08d807c03ef296d38ef73e9b827a3d8c77cead9ced44b07d64c10f5f7d0746",
+      "inputs": [
+        {
+          "frame": 100,
+          "buttons": [
+            "DOWN"
+          ]
+        },
+        {
+          "frame": 110,
+          "buttons": []
+        },
+        {
+          "frame": 120,
+          "buttons": [
+            "DOWN"
+          ]
+        },
+        {
+          "frame": 130,
+          "buttons": []
+        },
+        {
+          "frame": 140,
+          "buttons": [
+            "DOWN"
+          ]
+        },
+        {
+          "frame": 150,
+          "buttons": []
+        },
+        {
+          "frame": 160,
+          "buttons": [
+            "DOWN"
+          ]
+        },
+        {
+          "frame": 170,
+          "buttons": []
+        },
+        {
+          "frame": 180,
+          "buttons": [
+            "START"
+          ]
+        }
+      ],
+      "expectedFramebufferSha256": "288d3554f23d40ae69d720ea0def7e5a4982e21076686a5e8a09435e1ca9bead",
+      "referenceFramebufferSha256": "288d3554f23d40ae69d720ea0def7e5a4982e21076686a5e8a09435e1ca9bead",
+      "reference": "mGBA HLE, upstream verified pass screen at 500 frames",
+      "source": "destoer/armwrestler-gba-fixed",
+      "sourceCommit": "802e55ad61b421f4bbbc6f74f96aa4e5df4d630f"
+    },
+    {
+      "id": "armwrestler-thumb-ldm-stm",
+      "rom": "roms/armwrestler/armwrestler-gba-fixed.gba",
+      "frames": 500,
+      "romSha256": "9f08d807c03ef296d38ef73e9b827a3d8c77cead9ced44b07d64c10f5f7d0746",
+      "inputs": [
+        {
+          "frame": 100,
+          "buttons": [
+            "DOWN"
+          ]
+        },
+        {
+          "frame": 110,
+          "buttons": []
+        },
+        {
+          "frame": 120,
+          "buttons": [
+            "DOWN"
+          ]
+        },
+        {
+          "frame": 130,
+          "buttons": []
+        },
+        {
+          "frame": 140,
+          "buttons": [
+            "DOWN"
+          ]
+        },
+        {
+          "frame": 150,
+          "buttons": []
+        },
+        {
+          "frame": 160,
+          "buttons": [
+            "DOWN"
+          ]
+        },
+        {
+          "frame": 170,
+          "buttons": []
+        },
+        {
+          "frame": 180,
+          "buttons": [
+            "DOWN"
+          ]
+        },
+        {
+          "frame": 190,
+          "buttons": []
+        },
+        {
+          "frame": 200,
+          "buttons": [
+            "START"
+          ]
+        }
+      ],
+      "expectedFramebufferSha256": "9c039fc3488e8e0dba7b32084022e3750444f79be99d2009c9f2119ed408efe6",
+      "referenceFramebufferSha256": "9c039fc3488e8e0dba7b32084022e3750444f79be99d2009c9f2119ed408efe6",
+      "reference": "mGBA HLE, upstream verified pass screen at 500 frames",
+      "source": "destoer/armwrestler-gba-fixed",
+      "sourceCommit": "802e55ad61b421f4bbbc6f74f96aa4e5df4d630f"
+    }
+  ]
+}

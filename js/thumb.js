@@ -814,10 +814,12 @@ class ARMCoreThumb {
 	constructSWI(immediate) {
 		var cpu = this.cpu;
 		var gprs = cpu.gprs;
-		return function () {
+		var instruction = function () {
 			cpu.irq.swi(immediate);
 			cpu.mmu.waitPrefetch(gprs[cpu.PC]);
 		};
+		instruction.mayStartHLEBIOSCall = true;
+		return instruction;
 	}
 	constructTST(rd, rm) {
 		var cpu = this.cpu;

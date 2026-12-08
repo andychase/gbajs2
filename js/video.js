@@ -1,10 +1,21 @@
 class GameBoyAdvanceVideo {
 	constructor() {
-		try {
-			this.renderPath = new GameBoyAdvanceRenderProxy();
-		} catch(err) {
-			console.log("Service worker renderer couldn't load. Save states (not save files) may be glitchy")
+		var forceSoftwareRenderer =
+			typeof globalThis !== "undefined" &&
+			globalThis.GBA_FORCE_SOFTWARE_RENDERER === true;
+		if (forceSoftwareRenderer) {
 			this.renderPath = new GameBoyAdvanceSoftwareRenderer();
+		} else {
+			try {
+				this.renderPath = new GameBoyAdvanceRenderProxy();
+			} catch {
+				if (typeof console !== "undefined" && typeof console.warn === "function") {
+					console.warn(
+						"Web Worker renderer unavailable; using software rendering."
+					);
+				}
+				this.renderPath = new GameBoyAdvanceSoftwareRenderer();
+			}
 		}
 		if (this.renderPath.worker) {
 			this.renderPath.onWorkerError = (error) =>
@@ -70,6 +81,7 @@ class GameBoyAdvanceVideo {
 			if (registers) {
 				var register = (address) => registers[address >> 1] || 0;
 				renderer.writeDisplayControl(register(io.DISPCNT));
+				renderer.writeGreenSwap(register(io.GREENSWP));
 				for (var bg = 0; bg < 4; ++bg) {
 					renderer.writeBackgroundControl(
 						bg,
@@ -191,7 +203,7 @@ class GameBoyAdvanceVideo {
 		this.nextVblankIRQ = 0;
 		this.nextVcounterIRQ = 0;
 	}
-	freeze() {
+	freeze(forRestore) {
 		return {
 			timingVersion: 2,
 			inHblank: this.inHblank,
@@ -208,7 +220,7 @@ class GameBoyAdvanceVideo {
 			nextHblankIRQ: this.nextHblankIRQ,
 			nextVblankIRQ: this.nextVblankIRQ,
 			nextVcounterIRQ: this.nextVcounterIRQ,
-			renderPath: this.renderPath.freeze(this.core.encodeBase64)
+			renderPath: this.renderPath.freeze(this.core.encodeBase64, forRestore)
 		};
 	}
 	defrost(frost) {
@@ -342,6 +354,13 @@ class GameBoyAdvanceVideo {
 					// The current visible line is complete when Hblank begins.
 					this.renderPath.drawScanline(this.vcount);
 					this.cpu.mmu.runHblankDmas(eventCycle);
+				}
+				if (
+					this.vcount >= 2 &&
+					this.vcount < this.VERTICAL_PIXELS + 2 &&
+					typeof this.cpu.mmu.runDisplayStartDma == "function"
+				) {
+					this.cpu.mmu.runDisplayStartDma(eventCycle, this.vcount);
 				}
 				if (this.hblankIRQ) {
 					this.cpu.irq.raiseIRQ(this.cpu.irq.IRQ_HBLANK);

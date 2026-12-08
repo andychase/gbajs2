@@ -48,7 +48,13 @@ class Serializer {
 	static TAG_STRUCT = 3;
 	static TAG_BLOB = 4;
 	static TAG_BOOLEAN = 5;
+	static TAG_ARRAY = 6;
+	static TAG_NULL = 7;
+	static TAG_UNDEFINED = 8;
+	static TAG_NUMBER = 9;
 	static TYPE = "application/octet-stream";
+	static MAX_STATE_FILE_BYTES = 16 * 1024 * 1024;
+	static MAX_STATE_IMAGE_PIXELS = 4 * 1024 * 1024;
 
 	static pack(value) {
 		var object = new DataView(new ArrayBuffer(4));
@@ -59,6 +65,12 @@ class Serializer {
 	static pack8(value) {
 		var object = new DataView(new ArrayBuffer(1));
 		object.setUint8(0, value, true);
+		return object.buffer;
+	}
+
+	static packNumber(value) {
+		var object = new DataView(new ArrayBuffer(8));
+		object.setFloat64(0, value, true);
 		return object.buffer;
 	}
 
@@ -76,43 +88,73 @@ class Serializer {
 		var parts = [];
 		var size = 4;
 		for (var i in stream) {
-			if (stream.hasOwnProperty(i)) {
+			if (Object.prototype.hasOwnProperty.call(stream, i)) {
 				var tag;
 				var head = Serializer.prefix(i);
-				var body;
-				switch (typeof stream[i]) {
-					case "number":
-						tag = Serializer.TAG_INT;
-						body = Serializer.pack(stream[i]);
-						break;
-					case "string":
-						tag = Serializer.TAG_STRING;
-						body = Serializer.prefix(stream[i]);
-						break;
-					case "object":
-						if (stream[i].type == Serializer.TYPE) {
-							tag = Serializer.TAG_BLOB;
-							body = stream[i];
-						} else {
-							tag = Serializer.TAG_STRUCT;
-							body = Serializer.serialize(stream[i]);
-						}
-						break;
-					case "boolean":
-						tag = Serializer.TAG_BOOLEAN;
-						body = Serializer.pack8(stream[i]);
-						break;
-					default:
-						console.log(stream[i]);
-						break;
+				var body = null;
+				if (stream[i] === null) {
+					tag = Serializer.TAG_NULL;
+				} else if (typeof stream[i] === "undefined") {
+					tag = Serializer.TAG_UNDEFINED;
+				} else if (Array.isArray(stream[i])) {
+					tag = Serializer.TAG_ARRAY;
+					body = Serializer.serialize(stream[i]);
+				} else {
+					switch (typeof stream[i]) {
+						case "number":
+							if (
+								Number.isInteger(stream[i]) &&
+								stream[i] >= 0 &&
+								stream[i] <= 0xffffffff &&
+								!Object.is(stream[i], -0)
+							) {
+								tag = Serializer.TAG_INT;
+								body = Serializer.pack(stream[i]);
+							} else {
+								// CPU cycle counts outgrow 32 bits in long play sessions, and
+								// signed/fractional fields must not silently wrap or truncate.
+								tag = Serializer.TAG_NUMBER;
+								body = Serializer.packNumber(stream[i]);
+							}
+							break;
+						case "string":
+							tag = Serializer.TAG_STRING;
+							body = Serializer.prefix(stream[i]);
+							break;
+						case "object":
+							if (stream[i].type == Serializer.TYPE) {
+								tag = Serializer.TAG_BLOB;
+								body = stream[i];
+							} else if (
+								Object.prototype.toString.call(stream[i]) ===
+									"[object ArrayBuffer]" ||
+								ArrayBuffer.isView(stream[i])
+							) {
+								// Deserialized blobs are ArrayBuffers. Preserve them when an
+								// imported state is stored again in a save slot.
+								tag = Serializer.TAG_BLOB;
+								body = Serializer.prefix(stream[i]);
+							} else {
+								tag = Serializer.TAG_STRUCT;
+								body = Serializer.serialize(stream[i]);
+							}
+							break;
+						case "boolean":
+							tag = Serializer.TAG_BOOLEAN;
+							body = Serializer.pack8(stream[i]);
+							break;
+						default:
+							throw new TypeError(
+								"Unsupported save-state value: " + typeof stream[i]
+							);
+					}
 				}
-				size +=
-					1 +
-					head.size +
-					(body.size || body.byteLength || body.length);
+				size += 1 + head.size + (body ? body.size || body.byteLength || body.length : 0);
 				parts.push(Serializer.pack8(tag));
 				parts.push(head);
-				parts.push(body);
+				if (body) {
+					parts.push(body);
+				}
 			}
 		}
 		parts.unshift(Serializer.pack(size));
@@ -120,6 +162,17 @@ class Serializer {
 	}
 
 	static deserialize(blob, callback) {
+		if (
+			blob &&
+			typeof blob.size === "number" &&
+			blob.size > Serializer.MAX_STATE_FILE_BYTES
+		) {
+			callback(
+				null,
+				new RangeError("Save-state file exceeds the 16 MiB safety limit")
+			);
+			return;
+		}
 		var reader = new FileReader();
 		reader.onload = function (data) {
 			var state;
@@ -140,9 +193,9 @@ class Serializer {
 		reader.readAsArrayBuffer(blob);
 	}
 
-	static deserealizeStream(view, pointer) {
+	static deserealizeStream(view, pointer, isArray) {
 		pointer.push();
-		var object = {};
+		var object = isArray ? [] : {};
 		var remaining = view.getUint32(pointer.advance(4), true);
 		while (pointer.mark() < remaining) {
 			var tag = view.getUint8(pointer.advance(1));
@@ -152,11 +205,17 @@ class Serializer {
 				case Serializer.TAG_INT:
 					body = view.getUint32(pointer.advance(4), true);
 					break;
+				case Serializer.TAG_NUMBER:
+					body = view.getFloat64(pointer.advance(8), true);
+					break;
 				case Serializer.TAG_STRING:
 					body = pointer.readString(view);
 					break;
 				case Serializer.TAG_STRUCT:
 					body = Serializer.deserealizeStream(view, pointer);
+					break;
+				case Serializer.TAG_ARRAY:
+					body = Serializer.deserealizeStream(view, pointer, true);
 					break;
 				case Serializer.TAG_BLOB:
 					var size = view.getUint32(pointer.advance(4), true);
@@ -168,8 +227,21 @@ class Serializer {
 				case Serializer.TAG_BOOLEAN:
 					body = !!view.getUint8(pointer.advance(1));
 					break;
+				case Serializer.TAG_NULL:
+					body = null;
+					break;
+				case Serializer.TAG_UNDEFINED:
+					body = undefined;
+					break;
+				default:
+					throw new Error("Unknown serialized data type: " + tag);
 			}
-			object[head] = body;
+			Object.defineProperty(object, head, {
+				configurable: true,
+				enumerable: true,
+				value: body,
+				writable: true
+			});
 		}
 		if (pointer.mark() > remaining) {
 			throw "Size of serialized data exceeded";
@@ -249,6 +321,17 @@ class Serializer {
 	}
 
 	static deserializePNG(blob, callback) {
+		if (
+			blob &&
+			typeof blob.size === "number" &&
+			blob.size > Serializer.MAX_STATE_FILE_BYTES
+		) {
+			callback(
+				null,
+				new RangeError("Save-state file exceeds the 16 MiB safety limit")
+			);
+			return;
+		}
 		var reader = new FileReader();
 		reader.onload = function (data) {
 			var image = document.createElement("img");
@@ -259,39 +342,47 @@ class Serializer {
 					if (!width || !height) {
 						throw new Error("Save-state image is empty");
 					}
+					if (
+						!Number.isSafeInteger(width * height) ||
+						width * height > Serializer.MAX_STATE_IMAGE_PIXELS
+					) {
+						throw new RangeError(
+							"Save-state image exceeds the 4 million pixel safety limit"
+						);
+					}
 					var canvas = document.createElement("canvas");
 					canvas.width = width;
 					canvas.height = height;
 					var context = canvas.getContext("2d");
 					context.drawImage(image, 0, 0);
 					var pixels = context.getImageData(0, 0, width, height);
-					var bytes = [];
+					var decodedSize = 0;
+					for (var pixel = 3; pixel < pixels.data.length; pixel += 4) {
+						decodedSize += pixels.data[pixel] ? 1 : 3;
+					}
+					if (decodedSize > Serializer.MAX_STATE_FILE_BYTES) {
+						throw new RangeError(
+							"Decoded save-state exceeds the 16 MiB safety limit"
+						);
+					}
+					var bytes = new Uint8Array(decodedSize);
+					var bytePointer = 0;
 					for (var y = 0; y < height; ++y) {
 						for (var x = 0; x < width; ++x) {
 							var pixel = (x + y * width) * 4;
 							if (!pixels.data[pixel + 3]) {
-								bytes.push(
-									pixels.data[pixel],
-									pixels.data[pixel + 1],
-									pixels.data[pixel + 2]
-								);
+								bytes[bytePointer++] = pixels.data[pixel];
+								bytes[bytePointer++] = pixels.data[pixel + 1];
+								bytes[bytePointer++] = pixels.data[pixel + 2];
 							} else {
-								bytes.push(
+								bytes[bytePointer++] =
 									(pixels.data[pixel] & 7) |
 									((pixels.data[pixel + 1] & 7) << 3) |
-									((pixels.data[pixel + 2] & 7) << 6)
-								);
+									((pixels.data[pixel + 2] & 7) << 6);
 							}
 						}
 					}
-					var newBlob = new Blob(
-						bytes.map(function (byte) {
-							var array = new Uint8Array(1);
-							array[0] = byte;
-							return array;
-						}),
-						{ type: Serializer.TYPE }
-					);
+					var newBlob = new Blob([bytes], { type: Serializer.TYPE });
 					Serializer.deserialize(newBlob, callback);
 				} catch (error) {
 					callback(null, error);

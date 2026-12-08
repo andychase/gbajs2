@@ -91,42 +91,57 @@ class ARMCore {
 
 		var gprs = this.gprs;
 		var mmu = this.mmu;
+		var pcIndex = this.PC;
 		this.step = function () {
-			if (typeof this.irq.resumeHLEBIOSCallIfReady == "function") {
-				if (this.irq.resumeHLEBIOSCallIfReady()) {
+			var irq = this.irq;
+			var pendingHLEBIOSCalls = irq.pendingHLEBIOSCalls;
+			if (
+				pendingHLEBIOSCalls &&
+				pendingHLEBIOSCalls.length &&
+				typeof irq.resumeHLEBIOSCallIfReady == "function"
+			) {
+				if (irq.resumeHLEBIOSCallIfReady()) {
 					return;
 				}
 			}
-			if (this.irq.halted && this.irq.stepHalt()) {
+			if (irq.halted && irq.stepHalt()) {
 				return;
 			}
-			var instruction =
-				this.instruction ||
-				(this.instruction = this.loadInstruction(
-					gprs[this.PC] - this.instructionWidth
-				));
+			var instruction = this.instruction;
+			if (!instruction) {
+				instruction = this.instruction = this.loadInstruction(
+					gprs[pcIndex] - this.instructionWidth
+				);
+			}
 			if (!instruction.writesPC) {
-				if (instruction.next == null) {
-					instruction.next = this.loadInstruction(gprs[this.PC]);
+				var next = instruction.next;
+				if (next == null) {
+					next = instruction.next = this.loadInstruction(
+						gprs[pcIndex]
+					);
 				}
-				if (
-					instruction.next.next == null &&
-					!instruction.next.writesPC
-				) {
-					instruction.next.next = this.loadInstruction(
-						gprs[this.PC] + this.instructionWidth
+				if (next.next == null && !next.writesPC) {
+					next.next = this.loadInstruction(
+						gprs[pcIndex] + this.instructionWidth
 					);
 				}
 			}
-			gprs[this.PC] += this.instructionWidth;
+			gprs[pcIndex] += this.instructionWidth;
 			this.conditionPassed = true;
 			instruction();
-			if (
-				typeof this.irq.isHLEBIOSCallBlocking == "function" &&
-				this.irq.isHLEBIOSCallBlocking()
-			) {
-				this.instruction = null;
-				return;
+			// Only a SWI can enqueue an HLE BIOS call. Ordinary instructions
+			// skip the queue check on this hot path.
+			if (instruction.mayStartHLEBIOSCall) {
+				pendingHLEBIOSCalls = irq.pendingHLEBIOSCalls;
+				if (
+					pendingHLEBIOSCalls &&
+					pendingHLEBIOSCalls.length &&
+					typeof irq.isHLEBIOSCallBlocking == "function" &&
+					irq.isHLEBIOSCallBlocking()
+				) {
+					this.instruction = null;
+					return;
+				}
 			}
 
 			if (!instruction.writesPC) {
@@ -136,14 +151,14 @@ class ARMCore {
 						instruction.next == null
 					) {
 						instruction.next = this.loadInstruction(
-							gprs[this.PC] - this.instructionWidth
+							gprs[pcIndex] - this.instructionWidth
 						);
 					}
 					this.instruction = instruction.next;
 				}
 			} else {
 				if (this.conditionPassed) {
-					var pc = (gprs[this.PC] &= 0xfffffffe);
+					var pc = (gprs[pcIndex] &= 0xfffffffe);
 					if (this.execMode == this.MODE_ARM) {
 						mmu.wait32(pc);
 						mmu.waitPrefetch32(pc);
@@ -151,7 +166,7 @@ class ARMCore {
 						mmu.wait(pc);
 						mmu.waitPrefetch(pc);
 					}
-					gprs[this.PC] += this.instructionWidth;
+					gprs[pcIndex] += this.instructionWidth;
 					if (!instruction.fixedJump) {
 						this.instruction = null;
 					} else if (this.instruction != null) {
@@ -160,7 +175,7 @@ class ARMCore {
 							instruction.next.page.invalid
 						) {
 							instruction.next = this.loadInstruction(
-								gprs[this.PC] - this.instructionWidth
+								gprs[pcIndex] - this.instructionWidth
 							);
 						}
 						this.instruction = instruction.next;
@@ -169,7 +184,9 @@ class ARMCore {
 					this.instruction = null;
 				}
 			}
-			this.irq.updateTimers();
+			if (!(irq.nextEvent > this.cycles)) {
+				irq.updateTimers();
+			}
 		};
 	}
 	freeze() {
@@ -193,6 +210,7 @@ class ARMCore {
 				this.gprs[15]
 			],
 			mode: this.mode,
+			execMode: this.execMode,
 			cpsrI: this.cpsrI,
 			cpsrF: this.cpsrF,
 			cpsrV: this.cpsrV,
@@ -260,6 +278,14 @@ class ARMCore {
 		this.gprs[15] = frost.gprs[15];
 
 		this.mode = frost.mode;
+		// Older snapshots did not store the ARM/Thumb execution state; keep the
+		// current decoder for those records because that state cannot be inferred.
+		if (
+			frost.execMode === this.MODE_ARM ||
+			frost.execMode === this.MODE_THUMB
+		) {
+			this.switchExecMode(frost.execMode);
+		}
 		this.cpsrI = frost.cpsrI;
 		this.cpsrF = frost.cpsrF;
 		this.cpsrV = frost.cpsrV;
@@ -369,17 +395,22 @@ class ARMCore {
 		return next;
 	}
 	recordBIOSOpcode(address, opcode, width) {
-		var bios = this.mmu && this.mmu.bios;
-		if (
-			bios &&
-			typeof bios.recordFetchedOpcode == "function" &&
-			address >= 0 &&
-			address < this.mmu.SIZE_BIOS
-		) {
+		var mmu = this.mmu;
+		if (!mmu || address < 0) {
+			return;
+		}
+		var bios = mmu.bios;
+		if (!bios) {
+			return;
+		}
+		if (address < mmu.SIZE_BIOS) {
+			if (typeof bios.recordFetchedOpcode != "function") {
+				return;
+			}
 			bios.recordFetchedOpcode(opcode, width);
 			if (
 				!bios.real &&
-				bios.buffer.byteLength < this.mmu.SIZE_BIOS &&
+				bios.buffer.byteLength < mmu.SIZE_BIOS &&
 				this.mode == this.MODE_IRQ &&
 				address == 0x5c &&
 				(opcode >>> 0) == 0xe510f004
@@ -389,9 +420,8 @@ class ARMCore {
 				bios.hleIRQHandoffPending = true;
 			}
 		} else if (
-			bios &&
-			typeof bios.recordHLEStartupExit == "function" &&
-			address >= this.mmu.SIZE_BIOS
+			address >= mmu.SIZE_BIOS &&
+			typeof bios.recordHLEStartupExit == "function"
 		) {
 			if (bios.hleStartupPending) {
 				bios.recordHLEStartupExit();
@@ -444,7 +474,6 @@ class ARMCore {
 			var newBank = this.selectBank(newMode);
 			var oldBank = this.selectBank(this.mode);
 			if (newBank != oldBank) {
-				// TODO: support FIQ
 				if (newMode == this.MODE_FIQ || this.mode == this.MODE_FIQ) {
 					var oldFiqBank = (oldBank == this.BANK_FIQ) + 0;
 					var newFiqBank = (newBank == this.BANK_FIQ) + 0;

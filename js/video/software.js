@@ -1,3 +1,9 @@
+var gbaNativeLittleEndian = (function () {
+	var buffer = new ArrayBuffer(4);
+	new Uint32Array(buffer)[0] = 0x01020304;
+	return new Uint8Array(buffer)[0] === 0x04;
+})();
+
 class MemoryAligned16 {
 	constructor(size) {
 		this.buffer = new Uint16Array(size >> 1);
@@ -304,6 +310,26 @@ class GameBoyAdvancePalette {
 		var br = (bColor & 0x001F);
 		var bg = (bColor & 0x03E0) >> 5;
 		var bb = (bColor & 0x7C00) >> 10;
+		var aWeightFixed = aWeight * 16;
+		var bWeightFixed = bWeight * 16;
+		if (
+			aWeightFixed >= 0 &&
+			aWeightFixed <= 16 &&
+			(aWeightFixed | 0) === aWeightFixed &&
+			bWeightFixed >= 0 &&
+			bWeightFixed <= 16 &&
+			(bWeightFixed | 0) === bWeightFixed
+		) {
+			// GBA blend coefficients are 1/16 steps. Integer channel math avoids
+			// three floating-point multiplies and Math.min calls for every pixel.
+			var fixedR = (aWeightFixed * ar + bWeightFixed * br) >> 4;
+			var fixedG = (aWeightFixed * ag + bWeightFixed * bg) >> 4;
+			var fixedB = (aWeightFixed * ab + bWeightFixed * bb) >> 4;
+			if (fixedR > 0x1F) fixedR = 0x1F;
+			if (fixedG > 0x1F) fixedG = 0x1F;
+			if (fixedB > 0x1F) fixedB = 0x1F;
+			return fixedR | (fixedG << 5) | (fixedB << 10);
+		}
 
 		var r = Math.min(aWeight * ar + bWeight * br, 0x1F);
 		var g = Math.min(aWeight * ag + bWeight * bg, 0x1F);
@@ -859,6 +885,7 @@ class GameBoyAdvanceSoftwareRenderer {
 		this.objOam = new GameBoyAdvanceOAM(mmu.SIZE_OAM);
 		this.objOam.video = this;
 		this.objOamAppliedVersions = new Uint32Array(mmu.SIZE_OAM >> 1);
+		this.stagedObjOamEpoch = -1;
 		this.stageObjOam();
 		this.lastObjScanline = null;
 		this.objLayers = [
@@ -884,6 +911,7 @@ class GameBoyAdvanceSoftwareRenderer {
 		this.hblankIntervalFree = 0;
 		this.objCharacterMapping = 0;
 		this.forcedBlank = 1;
+		this.greenSwap = 0;
 		this.win0 = 0;
 		this.win1 = 0;
 		this.objwin = 0;
@@ -1060,6 +1088,12 @@ class GameBoyAdvanceSoftwareRenderer {
 		}
 	}
 	stageObjOam() {
+		// OAM writes, including affine matrix writes, advance writeEpoch. Most
+		// scanlines have no OAM changes, so avoid rescanning all 512 words and
+		// copying all 32 matrices when the source epoch is unchanged.
+		if (this.stagedObjOamEpoch === this.oam.writeEpoch) {
+			return;
+		}
 		for (var i = 0; i < this.oam.buffer.length; ++i) {
 			if (
 				this.objOamAppliedVersions[i] !== this.oam.writeVersions[i] ||
@@ -1077,12 +1111,16 @@ class GameBoyAdvanceSoftwareRenderer {
 			this.objOam.scalerot[i].c = this.oam.scalerot[i].c;
 			this.objOam.scalerot[i].d = this.oam.scalerot[i].d;
 		}
+		this.stagedObjOamEpoch = this.oam.writeEpoch;
 	}
 	primeObjOamForLineZero() {
 		this.stageObjOam();
 		this.lastObjScanline = this.VERTICAL_TOTAL_PIXELS - 1;
 	}
-	freeze() {
+	freeze(encodeBase64, forRestore) {
+		var snapshotBuffer = function (buffer) {
+			return forRestore ? buffer.slice(0) : Serializer.prefix(buffer);
+		};
 		var palette = new Uint16Array(512);
 		var oamScalers = new Float64Array(32 * 4);
 		var objOamScalers = new Float64Array(32 * 4);
@@ -1106,24 +1144,27 @@ class GameBoyAdvanceSoftwareRenderer {
 			objOamDisabled[i] = this.objOam.objs[i].disable;
 		}
 		return {
-			palette: Serializer.prefix(palette.buffer),
-			vram: Serializer.prefix(this.vram.buffer.buffer),
-			oam: Serializer.prefix(this.oam.buffer.buffer),
-			oamWriteVersions: Serializer.prefix(this.oam.writeVersions.buffer),
+			palette: snapshotBuffer(palette.buffer),
+			vram: snapshotBuffer(this.vram.buffer.buffer),
+			oam: snapshotBuffer(this.oam.buffer.buffer),
+			oamWriteVersions: snapshotBuffer(this.oam.writeVersions.buffer),
 			oamWriteEpoch: this.oam.writeEpoch,
 			oamInitialized: this.oam.initialized,
-			oamDisabled: Serializer.prefix(oamDisabled.buffer),
-			oamScalers: Serializer.prefix(oamScalers.buffer),
-			objOam: Serializer.prefix(this.objOam.buffer.buffer),
-			objOamAppliedVersions: Serializer.prefix(this.objOamAppliedVersions.buffer),
-			objOamDisabled: Serializer.prefix(objOamDisabled.buffer),
-			objOamScalers: Serializer.prefix(objOamScalers.buffer),
+			oamDisabled: snapshotBuffer(oamDisabled.buffer),
+			oamScalers: snapshotBuffer(oamScalers.buffer),
+			objOam: snapshotBuffer(this.objOam.buffer.buffer),
+			objOamAppliedVersions: snapshotBuffer(this.objOamAppliedVersions.buffer),
+			objOamDisabled: snapshotBuffer(objOamDisabled.buffer),
+			objOamScalers: snapshotBuffer(objOamScalers.buffer),
 			lastObjScanline: this.lastObjScanline === null
 				? -1
 				: this.lastObjScanline
 		};
 	}
 	defrost(frost) {
+		// Restored OAM and affine matrices may not match the current OBJ latch;
+		// force one synchronization at the next scanline boundary.
+		this.stagedObjOamEpoch = -1;
 		if (frost.palette) {
 			this.palette.overwrite(new Uint16Array(frost.palette));
 		}
@@ -1188,7 +1229,15 @@ class GameBoyAdvanceSoftwareRenderer {
 		}
 	}
 	setBacking(backing) {
-		this.pixelData = backing;
+		this.attachBacking(backing);
+		if (this.pixelData32) {
+			this.pixelData32.fill(
+				0xffffffff,
+				0,
+				this.HORIZONTAL_PIXELS * this.VERTICAL_PIXELS
+			);
+			return;
+		}
 
 		// Clear backing first
 		for (var offset = 0; offset < this.HORIZONTAL_PIXELS * this.VERTICAL_PIXELS * 4;) {
@@ -1196,6 +1245,21 @@ class GameBoyAdvanceSoftwareRenderer {
 			this.pixelData.data[offset++] = 0xFF;
 			this.pixelData.data[offset++] = 0xFF;
 			this.pixelData.data[offset++] = 0xFF;
+		}
+	}
+	attachBacking(backing) {
+		this.pixelData = backing;
+		this.pixelData32 = null;
+		if (
+			gbaNativeLittleEndian &&
+			backing.data.byteOffset % 4 === 0 &&
+			backing.data.byteLength % 4 === 0
+		) {
+			this.pixelData32 = new Uint32Array(
+				backing.data.buffer,
+				backing.data.byteOffset,
+				backing.data.byteLength >> 2
+			);
 		}
 	}
 	writeDisplayControl(value) {
@@ -1228,6 +1292,9 @@ class GameBoyAdvanceSoftwareRenderer {
 		}
 
 		this.resetLayers();
+	}
+	writeGreenSwap(value) {
+		this.greenSwap = value & 0x0001;
 	}
 	writeBackgroundControl(bg, value) {
 		var bgData = this.bg[bg];
@@ -1560,9 +1627,8 @@ class GameBoyAdvanceSoftwareRenderer {
 				backing.color[offset] = raw
 					? row
 					: video.palette.accessColor(layer, index);
-				if (backing.unadjustedColor) {
-					backing.unadjustedColor[offset] = backing.color[offset];
-				}
+				// This path only runs with blending and windows disabled, so the
+				// unadjusted-color scratch value cannot be used during composition.
 				backing.stencil[offset] =
 					video.WRITTEN_MASK |
 					(oldStencil & video.OBJWIN_MASK) |
@@ -1774,11 +1840,9 @@ class GameBoyAdvanceSoftwareRenderer {
 		}
 	}
 	prepareScanline(backing) {
-		for (var x = 0; x < this.HORIZONTAL_PIXELS; ++x) {
-			backing.stencil[x] = this.target2[this.LAYER_BACKDROP];
-			if (backing.unadjustedColor) {
-				backing.unadjustedColor[x] = this.palette.colors[0][0];
-			}
+		backing.stencil.fill(this.target2[this.LAYER_BACKDROP]);
+		if (backing.unadjustedColor) {
+			backing.unadjustedColor.fill(this.palette.colors[0][0]);
 		}
 	}
 	windowRegionAt(x, y, stencil) {
@@ -2293,6 +2357,22 @@ class GameBoyAdvanceSoftwareRenderer {
 		var backdrop = this.palette.colors[0][0];
 		var xx = this.vcount * this.HORIZONTAL_PIXELS * 4;
 		if (!(this.win0 || this.win1 || this.objwin) && this.blendMode === 0) {
+			if (this.pixelData32) {
+				var pixels = this.pixelData32;
+				var pixelOffset = this.vcount * this.HORIZONTAL_PIXELS;
+				for (var x = 0; x < this.HORIZONTAL_PIXELS; ++x) {
+					color = backing.stencil[x] & this.WRITTEN_MASK
+						? backing.color[x]
+						: backdrop;
+					pixels[pixelOffset + x] =
+						0xff000000 |
+						((color & 0x001f) << 3) |
+						((color & 0x03e0) << 6) |
+						((color & 0x7c00) << 9);
+				}
+				this.applyGreenSwap();
+				return;
+			}
 			var data = this.pixelData.data;
 			for (var x = 0; x < this.HORIZONTAL_PIXELS; ++x) {
 				color = backing.stencil[x] & this.WRITTEN_MASK
@@ -2303,6 +2383,7 @@ class GameBoyAdvanceSoftwareRenderer {
 				data[xx++] = (color & 0x7c00) >> 7;
 				++xx;
 			}
+			this.applyGreenSwap();
 			return;
 		}
 		var isTarget2 = this.target2[this.LAYER_BACKDROP];
@@ -2345,6 +2426,21 @@ class GameBoyAdvanceSoftwareRenderer {
 			this.pixelData.data[xx++] = this.sharedColor[1];
 			this.pixelData.data[xx++] = this.sharedColor[2];
 			xx++;
+		}
+		this.applyGreenSwap();
+	}
+	applyGreenSwap() {
+		if (!this.greenSwap || !this.pixelData || !this.pixelData.data) {
+			return;
+		}
+		var data = this.pixelData.data;
+		var rowOffset = this.vcount * this.HORIZONTAL_PIXELS * 4;
+		for (var x = 0; x < this.HORIZONTAL_PIXELS; x += 2) {
+			var firstGreen = rowOffset + (x << 2) + 1;
+			var secondGreen = firstGreen + 4;
+			var green = data[firstGreen];
+			data[firstGreen] = data[secondGreen];
+			data[secondGreen] = green;
 		}
 	}
 	startDraw() {

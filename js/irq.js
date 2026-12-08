@@ -5,6 +5,7 @@ class GameBoyAdvanceInterruptHandler {
 
 		this.cpu = null;
 		this.pendingHLEBIOSCalls = [];
+		this.unimplementedSWIs = Object.create(null);
 		this.enable = false;
 
 		this.IRQ_VBLANK = 0x0;
@@ -40,8 +41,10 @@ class GameBoyAdvanceInterruptHandler {
 	clear() {
 		this.enable = false;
 		this.halted = false;
+		this.stopped = false;
 		this.enabledIRQs = 0;
 		this.interruptFlags = 0;
+		this.unimplementedSWIs = Object.create(null);
 
 		this.dma = new Array();
 		for (var i = 0; i < 4; ++i) {
@@ -61,7 +64,8 @@ class GameBoyAdvanceInterruptHandler {
 				doIrq: false,
 				enable: false,
 				nextIRQ: 0,
-				busyUntil: 0
+				busyUntil: 0,
+				latch: 0
 			});
 		}
 
@@ -83,19 +87,31 @@ class GameBoyAdvanceInterruptHandler {
 
 		this.nextEvent = 0;
 		this.springIRQ = false;
+		this.pendingTimedIRQs = [];
 		this.pendingHLEBIOSCalls = [];
 		this.resetSP();
 	}
-	freeze() {
+	freeze(forRestore) {
+		var pendingTimedIRQs = Array.isArray(this.pendingTimedIRQs)
+			? this.pendingTimedIRQs
+			: [];
 		return {
 			enable: this.enable,
 			halted: this.halted,
+			stopped: this.stopped,
 			enabledIRQs: this.enabledIRQs,
 			interruptFlags: this.interruptFlags,
-			dma: this.dma,
-			timers: this.timers,
+			dma: forRestore
+				? this.dma.map(function (dma) { return Object.assign({}, dma); })
+				: this.dma,
+			timers: forRestore
+				? this.timers.map(function (timer) { return Object.assign({}, timer); })
+				: this.timers,
 			nextEvent: this.nextEvent,
 			springIRQ: this.springIRQ,
+			pendingTimedIRQs: pendingTimedIRQs.map(function (pending) {
+				return Object.assign({}, pending);
+			}),
 			pendingHLEBIOSCalls: this.pendingHLEBIOSCalls.map(function (pending) {
 				return Object.assign({}, pending);
 			})
@@ -104,9 +120,18 @@ class GameBoyAdvanceInterruptHandler {
 	defrost(frost) {
 		this.enable = frost.enable;
 		this.halted = !!frost.halted;
+		this.stopped = !!frost.stopped;
 		this.enabledIRQs = frost.enabledIRQs;
 		this.interruptFlags = frost.interruptFlags;
 		this.dma = frost.dma;
+		for (var dmaIndex = 0; dmaIndex < this.dma.length; ++dmaIndex) {
+			// Older snapshots may retain bit 11 on DMA0-2 even though it is
+			// reserved there; only DMA3 has a Game Pak DREQ selector.
+			this.dma[dmaIndex].drq = dmaIndex === 3 && !!this.dma[dmaIndex].drq;
+			if (!Number.isFinite(this.dma[dmaIndex].latch)) {
+				this.dma[dmaIndex].latch = 0;
+			}
+		}
 		this.timers = frost.timers;
 		this.timersEnabled = 0;
 		if (this.timers[0].enable) {
@@ -123,6 +148,15 @@ class GameBoyAdvanceInterruptHandler {
 		}
 		this.nextEvent = frost.nextEvent;
 		this.springIRQ = frost.springIRQ;
+		this.pendingTimedIRQs = Array.isArray(frost.pendingTimedIRQs)
+			? frost.pendingTimedIRQs.filter(function (pending) {
+				return pending && Number.isInteger(pending.irqType) &&
+					pending.irqType >= 0 && pending.irqType < 16 &&
+					Number.isFinite(pending.dueCycle) && pending.dueCycle >= this.cpu.cycles;
+			}.bind(this)).map(function (pending) {
+				return { irqType: pending.irqType, dueCycle: pending.dueCycle };
+			})
+			: [];
 		this.pendingHLEBIOSCalls = frost.pendingHLEBIOSCalls
 			? frost.pendingHLEBIOSCalls.map(function (pending) {
 					return Object.assign({}, pending);
@@ -232,6 +266,9 @@ class GameBoyAdvanceInterruptHandler {
 		}
 	}
 	updateTimers() {
+		if (!Array.isArray(this.pendingTimedIRQs)) {
+			this.pendingTimedIRQs = [];
+		}
 		if (this.nextEvent > this.cpu.cycles) {
 			return;
 		}
@@ -254,6 +291,8 @@ class GameBoyAdvanceInterruptHandler {
 				this.core.sio.updateTimers();
 			}
 
+			// Device catch-up is complete. Timer overflows can advance CPU time
+			// below, and the snapshot is refreshed after each overflow.
 			var cycles = this.cpu.cycles;
 			if (this.timersEnabled) {
 				for (var timerIndex = 0; timerIndex < 4; ++timerIndex) {
@@ -261,7 +300,6 @@ class GameBoyAdvanceInterruptHandler {
 					if (!timer.enable || (timerIndex > 0 && timer.countUp)) {
 						continue;
 					}
-					cycles = Math.max(cycles, this.cpu.cycles);
 
 					var overflowInterval = timer.overflowInterval | 0;
 					if (overflowInterval < 1) {
@@ -278,11 +316,12 @@ class GameBoyAdvanceInterruptHandler {
 
 			// A completed one-shot DMA clears enable before its completion IRQ is
 			// delivered, so nextIRQ is the authoritative pending-event marker.
+			// `cycles` was refreshed after every timer overflow, including stalls.
 			var dma = this.dma[0];
 			if (
 				dma.doIrq &&
 				dma.nextIRQ &&
-				this.cpu.cycles >= dma.nextIRQ
+				cycles >= dma.nextIRQ
 			) {
 				dma.nextIRQ = 0;
 				this.raiseIRQ(this.IRQ_DMA0);
@@ -292,7 +331,7 @@ class GameBoyAdvanceInterruptHandler {
 			if (
 				dma.doIrq &&
 				dma.nextIRQ &&
-				this.cpu.cycles >= dma.nextIRQ
+				cycles >= dma.nextIRQ
 			) {
 				dma.nextIRQ = 0;
 				this.raiseIRQ(this.IRQ_DMA1);
@@ -302,7 +341,7 @@ class GameBoyAdvanceInterruptHandler {
 			if (
 				dma.doIrq &&
 				dma.nextIRQ &&
-				this.cpu.cycles >= dma.nextIRQ
+				cycles >= dma.nextIRQ
 			) {
 				dma.nextIRQ = 0;
 				this.raiseIRQ(this.IRQ_DMA2);
@@ -312,10 +351,23 @@ class GameBoyAdvanceInterruptHandler {
 			if (
 				dma.doIrq &&
 				dma.nextIRQ &&
-				this.cpu.cycles >= dma.nextIRQ
+				cycles >= dma.nextIRQ
 			) {
 				dma.nextIRQ = 0;
 				this.raiseIRQ(this.IRQ_DMA3);
+			}
+
+			for (
+				var timedIndex = this.pendingTimedIRQs.length - 1;
+				timedIndex >= 0;
+				--timedIndex
+			) {
+				var pendingTimedIRQ = this.pendingTimedIRQs[timedIndex];
+				if (pendingTimedIRQ.dueCycle > cycles) {
+					continue;
+				}
+				this.pendingTimedIRQs.splice(timedIndex, 1);
+				this.raiseIRQ(pendingTimedIRQ.irqType);
 			}
 		} while (this.cpu.cycles > cyclesBeforeEvents);
 
@@ -893,6 +945,10 @@ class GameBoyAdvanceInterruptHandler {
 				// Halt
 				this.halt();
 				break;
+			case 0x03:
+				// Stop
+				this.stop();
+				break;
 			case 0x05:
 				// VBlankIntrWait
 				this.cpu.gprs[0] = 1;
@@ -1142,6 +1198,18 @@ class GameBoyAdvanceInterruptHandler {
 					soundBias | (this.cpu.gprs[0] ? 0x200 : 0)
 				);
 				break;
+			case 0x1a:
+			case 0x1b:
+			case 0x1c:
+			case 0x20:
+			case 0x21:
+			case 0x22:
+			case 0x23:
+			case 0x24:
+			case 0x26:
+				// These HLE BIOS services use mGBA's NopCall entry (BX LR).
+				// Keep the defined no-op behavior quiet; unknown SWIs still warn below.
+				break;
 			case 0x1d:
 				// SoundDriverVSync
 				this.soundDriverVSync();
@@ -1191,6 +1259,11 @@ class GameBoyAdvanceInterruptHandler {
 				// instead of leaving the parameter pointer in r0 as a false success.
 				this.cpu.gprs[0] = 1;
 				break;
+			case 0x27:
+				// CustomHalt writes the low byte of r2 to HALTCNT. Reuse the I/O
+				// path so HALT and STOP share their normal IRQ and audio handling.
+				this.io.store8(this.io.HALTCNT, this.cpu.gprs[2] & 0x00ff);
+				break;
 			case 0x28:
 				// SoundDriverVSyncOff
 				this.soundDriverVSyncOff();
@@ -1199,10 +1272,33 @@ class GameBoyAdvanceInterruptHandler {
 				// SoundDriverVSyncOn
 				this.soundDriverVSyncOn();
 				break;
+			case 0x2a: {
+				// The HLE BIOS returns a table of 36 no-op sound-driver helpers.
+				// Keep r0's post-increment and the clobbered r1/r3 behavior of the
+				// BIOS routine so games can call those entries exactly as usual.
+				var jumpList = this.cpu.gprs[0] >>> 0;
+				var noOpAddress = this.core.mmu.HLE_BIOS_NOP_CALL;
+				for (var i = 0; i < 36; ++i) {
+					this.core.mmu.store32(jumpList + (i << 2), noOpAddress);
+				}
+				this.cpu.gprs[0] = (jumpList + 144) >>> 0;
+				this.cpu.gprs[1] = 0;
+				this.cpu.gprs[3] = noOpAddress;
+				break;
+			}
 			default:
-				this.core.WARN(
-					"Unimplemented software interrupt: 0x" + opcode.toString(16)
-				);
+				if (!this.unimplementedSWIs) {
+					this.unimplementedSWIs = Object.create(null);
+				}
+				if (!this.unimplementedSWIs[opcode]) {
+					this.unimplementedSWIs[opcode] = true;
+					if (this.core && typeof this.core.WARN == "function") {
+						this.core.WARN(
+							"Unimplemented software interrupt: 0x" +
+								opcode.toString(16)
+						);
+					}
+				}
 				break;
 		}
 	}
@@ -1221,6 +1317,9 @@ class GameBoyAdvanceInterruptHandler {
 		}
 	}
 	pollNextEvent() {
+		if (!Array.isArray(this.pendingTimedIRQs)) {
+			this.pendingTimedIRQs = [];
+		}
 		var nextEvent = this.video.nextEvent;
 		var test;
 
@@ -1258,6 +1357,13 @@ class GameBoyAdvanceInterruptHandler {
 			timer = this.timers[3];
 			test = timer.nextEvent;
 			if (timer.enable && test && (!nextEvent || test < nextEvent)) {
+				nextEvent = test;
+			}
+		}
+
+		for (var timedIndex = 0; timedIndex < this.pendingTimedIRQs.length; ++timedIndex) {
+			test = this.pendingTimedIRQs[timedIndex].dueCycle;
+			if (!nextEvent || test < nextEvent) {
 				nextEvent = test;
 			}
 		}
@@ -1341,9 +1447,56 @@ class GameBoyAdvanceInterruptHandler {
 		this.interruptFlags |= 1 << irqType;
 		this.io.registers[this.io.IF >> 1] = this.interruptFlags;
 
-		if (this.enable && this.enabledIRQs & (1 << irqType)) {
+		// STOP freezes the system clock. Only externally generated IRQ sources
+		// can wake it, and only when their IE bits are enabled. KEYCNT gating is
+		// applied before keypad IRQs reach this method.
+		var stopWakeMask =
+			this.MASK_KEYPAD | this.MASK_GAMEPAK | this.MASK_SIO;
+		var irqMask = 1 << irqType;
+		if (
+			this.stopped &&
+			(stopWakeMask & irqMask) &&
+			(this.enabledIRQs & irqMask)
+		) {
+			this.wakeStop();
+		}
+
+		if (this.enable && this.enabledIRQs & irqMask) {
 			this.cpu.raiseIRQ();
 		}
+	}
+	scheduleIRQ(irqType, delay) {
+		if (
+			!Number.isInteger(irqType) || irqType < 0 || irqType >= 16 ||
+			!Number.isFinite(delay) || delay <= 0
+		) {
+			this.raiseIRQ(irqType);
+			return;
+		}
+		if (!Array.isArray(this.pendingTimedIRQs)) {
+			this.pendingTimedIRQs = [];
+		}
+		this.pendingTimedIRQs.push({
+			irqType: irqType,
+			dueCycle: this.cpu.cycles + Math.floor(delay)
+		});
+		this.pollNextEvent();
+	}
+	wakeStop() {
+		if (!this.stopped) {
+			return false;
+		}
+		this.stopped = false;
+		if (
+			this.core &&
+			this.core.running &&
+			!this.core.paused &&
+			this.core.audio &&
+			typeof this.core.audio.pause == "function"
+		) {
+			this.core.audio.pause(false);
+		}
+		return true;
 	}
 	keypadIRQMatches(control, currentDown) {
 		var selected = control & 0x03ff;
@@ -1357,6 +1510,11 @@ class GameBoyAdvanceInterruptHandler {
 		return !!(pressed & selected);
 	}
 	keypadInputChanged(previousDown, currentDown) {
+		// Input polling starts before the first ROM reset initializes IO
+		// registers. No keypad IRQ can be evaluated until KEYCNT exists.
+		if (!this.io || !this.io.registers) {
+			return;
+		}
 		var control = this.io.registers[this.io.KEYCNT >> 1];
 		if (
 			!this.keypadIRQMatches(control, previousDown) &&
@@ -1379,17 +1537,23 @@ class GameBoyAdvanceInterruptHandler {
 		this.io.registers[this.io.IF >> 1] = this.interruptFlags;
 	}
 	dmaSetSourceAddress(dma, address) {
-		this.dma[dma].source = address & 0xfffffffe;
+		var mask = dma === 0 ? 0x07fffffe : 0x0ffffffe;
+		this.dma[dma].source = address & mask;
 	}
 	dmaSetDestAddress(dma, address) {
-		this.dma[dma].dest = address & 0xfffffffe;
+		var mask = dma === 3 ? 0x0ffffffe : 0x07fffffe;
+		this.dma[dma].dest = address & mask;
 	}
 	dmaSetWordCount(dma, count) {
-		this.dma[dma].count = count ? count : dma == 3 ? 0x10000 : 0x4000;
+		var maximum = dma == 3 ? 0x10000 : 0x4000;
+		count &= dma == 3 ? 0xffff : 0x3fff;
+		this.dma[dma].count = count || maximum;
 	}
 	dmaWriteControl(dma, control) {
 		var currentDma = this.dma[dma];
 		var wasEnabled = currentDma.enable;
+		// Bit 11 is reserved on DMA0-2 and selects Game Pak DREQ on DMA3.
+		control &= dma === 3 ? 0xffe0 : 0xf7e0;
 		currentDma.dstControl = (control & 0x0060) >> 5;
 		currentDma.srcControl = (control & 0x0180) >> 7;
 		currentDma.repeat = !!(control & 0x0200);
@@ -1400,8 +1564,8 @@ class GameBoyAdvanceInterruptHandler {
 		currentDma.enable = !!(control & 0x8000);
 		currentDma.nextIRQ = 0;
 
-		if (currentDma.drq) {
-			this.core.WARN("DRQ not implemented");
+		if (currentDma.drq && !wasEnabled && currentDma.enable) {
+			this.core.WARN("Game Pak DRQ DMA is waiting for a cartridge request");
 		}
 
 		if (!wasEnabled && currentDma.enable) {
@@ -1494,6 +1658,23 @@ class GameBoyAdvanceInterruptHandler {
 	halt() {
 		if (!(this.enabledIRQs & this.interruptFlags)) {
 			this.halted = true;
+		}
+	}
+	stop() {
+		var stopWakeMask =
+			this.MASK_KEYPAD | this.MASK_GAMEPAK | this.MASK_SIO;
+		this.halted = false;
+		if (this.enabledIRQs & this.interruptFlags & stopWakeMask) {
+			this.stopped = false;
+			return;
+		}
+		this.stopped = true;
+		if (
+			this.core &&
+			this.core.audio &&
+			typeof this.core.audio.pause == "function"
+		) {
+			this.core.audio.pause(true);
 		}
 	}
 	lz77(source, dest, unitsize) {
