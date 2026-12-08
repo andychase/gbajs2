@@ -211,7 +211,8 @@
 			return this.databasePromise;
 		}
 		var self = this;
-		this.databasePromise = new Promise(function (resolve, reject) {
+		var blocked = false;
+		var openPromise = new Promise(function (resolve, reject) {
 			if (!self.indexedDB || typeof self.indexedDB.open !== "function") {
 				reject(makeError("Browser storage for save states is unavailable"));
 				return;
@@ -230,19 +231,48 @@
 				}
 			};
 			request.onsuccess = function () {
-				resolve(request.result);
+				var database = request.result;
+				if (blocked) {
+					if (database && typeof database.close === "function") {
+						try {
+							database.close();
+						} catch (error) {
+							// The open was already rejected; do not leak an event-handler error.
+						}
+					}
+					return;
+				}
+				try {
+					database.onversionchange = function () {
+						if (typeof database.close === "function") {
+							try {
+								database.close();
+							} catch (error) {
+								// Still release the cached connection after a failed close.
+							}
+						}
+						if (self.databasePromise === openPromise) {
+							self.databasePromise = null;
+						}
+					};
+				} catch (error) {
+					// Some browser shims expose a read-only connection object.
+				}
+				resolve(database);
 			};
 			request.onerror = function () {
 				reject(request.error || makeError("Could not open save-state storage"));
 			};
 			request.onblocked = function () {
+				blocked = true;
 				reject(makeError("Save-state storage upgrade is blocked by another tab"));
 			};
 		});
-		this.databasePromise.catch(function () {
+		this.databasePromise = openPromise;
+		openPromise.catch(function () {
 			self.databasePromise = null;
 		});
-		return this.databasePromise;
+		return openPromise;
 	};
 
 	GameBoyAdvanceStateStore.prototype.request = function (mode, method, value) {
@@ -309,10 +339,9 @@
 
 	GameBoyAdvanceStateSlots.prototype.pause = function () {
 		if (this.execution && typeof this.execution.pause === "function") {
-			this.execution.pause();
-		} else {
-			this.gba.pause();
+			return this.execution.pause();
 		}
+		return this.gba.pause();
 	};
 
 	GameBoyAdvanceStateSlots.prototype.resume = function () {
@@ -381,7 +410,14 @@
 			return Promise.reject(makeError("No GBA game is loaded"));
 		}
 		var wasRunning = this.isRunning();
-		this.pause();
+		if (this.pause() === false) {
+			if (wasRunning && this.currentCart() === cart) {
+				this.resume();
+			}
+			return Promise.reject(
+				makeError("The current battery save could not be written; state was not restored")
+			);
+		}
 		var self = this;
 		var restoreStarted = false;
 		return identifyRom(cart)
@@ -406,7 +442,11 @@
 				if (self.currentCart() !== cart) {
 					throw makeError("The loaded game changed before the state could be restored");
 				}
-				self.pause();
+				if (self.pause() === false) {
+					throw makeError(
+						"The current battery save could not be written; state was not restored"
+					);
+				}
 				restoreGbaState(self.gba, loaded.state);
 				restoreStarted = true;
 				return loaded.record;
@@ -500,8 +540,26 @@
 		if (!cart) {
 			return Promise.reject(makeError("No GBA game is loaded"));
 		}
+		var maxStateFileBytes = this.serializer && this.serializer.MAX_STATE_FILE_BYTES;
+		if (
+			file &&
+			typeof file.size === "number" &&
+			typeof maxStateFileBytes === "number" &&
+			file.size > maxStateFileBytes
+		) {
+			return Promise.reject(
+				new RangeError("Save-state file exceeds the 16 MiB safety limit")
+			);
+		}
 		var wasRunning = this.isRunning();
-		this.pause();
+		if (this.pause() === false) {
+			if (wasRunning && this.currentCart() === cart) {
+				this.resume();
+			}
+			return Promise.reject(
+				makeError("The current battery save could not be written; state was not restored")
+			);
+		}
 		var self = this;
 		var restoreStarted = false;
 		return identifyRom(cart)
@@ -533,7 +591,11 @@
 				if (self.currentCart() !== cart) {
 					throw makeError("The loaded game changed before the state could be restored");
 				}
-				self.pause();
+				if (self.pause() === false) {
+					throw makeError(
+						"The current battery save could not be written; state was not restored"
+					);
+				}
 				var stateBlob = self.serializer.serialize(loaded.state);
 				restoreGbaState(self.gba, loaded.state);
 				restoreStarted = true;

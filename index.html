@@ -4,6 +4,9 @@
 		<title>GBA.js - Game Boy Advance 模拟器</title>
 		<link rel="stylesheet" href="resources/main.css" />
 		<script src="js/util.js"></script>
+		<script src="js/zip-rom.js"></script>
+		<script src="js/rom-patch.js"></script>
+		<script src="js/ereader.js"></script>
 		<script src="js/state-store.js"></script>
 		<script src="js/core.js"></script>
 		<script src="js/arm.js"></script>
@@ -24,8 +27,10 @@
 		<script src="js/gpio.js"></script>
 		<script src="js/gba.js"></script>
 		<script src="resources/xhr.js"></script>
-		<script src="resources/biosbin.js"></script>
+		<script src="resources/emibiosbin.js"></script>
 		<script>
+			window.GBA_FORCE_SOFTWARE_RENDERER =
+				new URLSearchParams(location.search).get('renderer') === 'software';
 			if (new URLSearchParams(location.search).get('perf') === '1') {
 				const performanceSamplerScript = document.createElement('script');
 				performanceSamplerScript.src = 'scripts/perf-sampler.js';
@@ -37,10 +42,15 @@
 			let gba;
 			let runCommands = [];
 			let debug = null;
+			let debuggerConnectTimer = null;
+			let debuggerStateRestoreBusy = false;
 			let stateSlots = null;
 			let batterySaveStore = null;
 			let iodineSaveEntries = [];
 			let iodineSaveReadToken = 0;
+			let pendingRomPatch = null;
+			let romPatchSelectionGeneration = 0;
+			let romPatchLoading = false;
 			let stateSlotBusy = false;
 			let stateSlotOperation = '';
 			let fullscreenReturnFocus = null;
@@ -144,18 +154,67 @@
 				if (!gba || !gba.keypad) {
 					return;
 				}
+				const keypad = gba.keypad;
+				const deviceSelect = document.getElementById('gamepad-device-select');
+				const connectedGamepads = keypad.gamepads.filter(function (gamepad) {
+					return gamepad && gamepad.connected !== false;
+				});
+				if (deviceSelect) {
+					while (deviceSelect.firstChild) {
+						deviceSelect.removeChild(deviceSelect.firstChild);
+					}
+					if (!connectedGamepads.length) {
+						const option = document.createElement('option');
+						option.value = '';
+						option.textContent = '未检测到手柄';
+						deviceSelect.appendChild(option);
+						deviceSelect.disabled = true;
+					} else {
+						connectedGamepads.forEach(function (gamepad, index) {
+							const option = document.createElement('option');
+							option.value = keypad.getGamepadProfileId(gamepad);
+							const layout = gamepad.mapping === 'standard'
+								? '标准布局'
+								: '需检查布局';
+							const controllerId = typeof gamepad.id === 'string'
+								? gamepad.id.trim().slice(0, 48)
+								: '';
+							option.textContent = '手柄 ' + (index + 1) +
+								(controllerId ? ' · ' + controllerId : '') + '（' + layout + '）';
+							deviceSelect.appendChild(option);
+						});
+						deviceSelect.disabled = false;
+						deviceSelect.value = keypad.selectedGamepadProfileId;
+					}
+						deviceSelect.disabled = !connectedGamepads.length ||
+						!!keypad.remappingGamepadId;
+				}
 				const ids = ['UP', 'DOWN', 'LEFT', 'RIGHT', 'A', 'B', 'L', 'R', 'START', 'SELECT'];
 				const names = {
 					UP: '上', DOWN: '下', LEFT: '左', RIGHT: '右',
 					A: 'A', B: 'B', L: 'L', R: 'R', START: '开始', SELECT: '选择'
 				};
-				const activeGamepad = gba.keypad.gamepads.find(function (gamepad) {
-					return gamepad && gamepad.connected !== false;
-				});
-				const needsManualGamepadMapping = activeGamepad &&
-					activeGamepad.mapping !== undefined &&
-					activeGamepad.mapping !== null &&
-					activeGamepad.mapping !== 'standard';
+				const selectedGamepad = keypad.getGamepadByProfileId(
+					keypad.selectedGamepadProfileId
+				);
+				const selectedProfileId = keypad.selectedGamepadProfileId;
+				const profileExport = document.getElementById('export-gamepad-profile');
+				const profileImport = document.getElementById('import-gamepad-profile');
+				const profileBusy = !!keypad.remappingGamepadId;
+				if (profileExport) {
+					profileExport.disabled = !selectedGamepad || profileBusy;
+				}
+				if (profileImport) {
+					profileImport.disabled = !selectedGamepad || profileBusy;
+				}
+				const resetProfile = document.getElementById('reset-gamepad-profile');
+				if (resetProfile) {
+					resetProfile.disabled = !selectedGamepad || profileBusy;
+				}
+				const needsManualGamepadMapping = selectedGamepad &&
+					selectedGamepad.mapping !== undefined &&
+					selectedGamepad.mapping !== null &&
+					selectedGamepad.mapping !== 'standard';
 				for (let i = 0; i < ids.length; ++i) {
 					const id = ids[i];
 					const keyboardButton = document.getElementById('keyboard-binding-' + id);
@@ -168,20 +227,42 @@
 					gamepadButton.textContent = waitingForGamepad
 						? '请按下手柄按键…'
 						: (
-							needsManualGamepadMapping && !gba.keypad.gamepadManualMappings[id]
+							needsManualGamepadMapping &&
+							!keypad.hasGamepadProfileMapping(selectedProfileId, id) &&
+							!keypad.gamepadManualMappings[id]
 								? '未映射'
-								: gamepadMappingLabel(gba.keypad.gamepadMappings[id])
+								: gamepadMappingLabel(
+									keypad.getGamepadMappingForProfile(selectedProfileId, id)
+								)
 						);
 					keyboardButton.setAttribute('aria-pressed', waitingForKeyboard);
 					gamepadButton.setAttribute('aria-pressed', waitingForGamepad);
 					keyboardButton.setAttribute('aria-label', '修改' + names[id] + '的键盘按键');
 					gamepadButton.setAttribute('aria-label', '修改' + names[id] + '的手柄按键');
 				}
+				const deadzoneInput = document.getElementById('gamepad-deadzone');
+				const deadzoneValue = document.getElementById('gamepad-deadzone-value');
+				if (deadzoneInput && deadzoneValue) {
+					const hasStableSelectedProfile = /^id:[^\r\n]{1,256}$/.test(selectedProfileId);
+					const deadzoneLabel = document.getElementById('gamepad-deadzone-label');
+					if (deadzoneLabel) {
+						deadzoneLabel.textContent = selectedGamepad && hasStableSelectedProfile
+							? '所选手柄摇杆死区'
+							: '默认摇杆死区';
+					}
+					const threshold = gba.keypad.getGamepadAxisThresholdForProfile(
+						selectedGamepad && hasStableSelectedProfile ? selectedProfileId : ''
+					);
+					deadzoneInput.value = String(threshold);
+					deadzoneValue.textContent = Math.round(threshold * 100) + '%';
+				}
 				const status = document.getElementById('mapping-status');
 				if (gba.keypad.remappingKeyId) {
 					status.textContent = '请按下要绑定的键，再点一次可取消。';
 				} else if (gba.keypad.remappingGamepadId) {
-					status.textContent = '请按下手柄按键或推动摇杆，再点一次可取消。';
+					status.textContent = connectedGamepads.length
+						? '请按下所选手柄的按键或推动摇杆；按 Escape 取消。'
+						: '请连接手柄后按下按键或推动摇杆；按 Escape 取消。';
 				} else {
 					status.textContent = '修改会自动保存在当前浏览器；未识别布局的手柄需逐项映射，未映射的按键不会触发游戏。';
 				}
@@ -291,6 +372,144 @@
 				setBoktaiLightLevel(level, false);
 			}
 
+			function configureEReaderControls() {
+				let panel = document.getElementById('ereader-controls');
+				if (panel) {
+					panel.hidden = !(gba && gba.mmu && gba.mmu.cart && gba.mmu.cart.ereader);
+				}
+			}
+
+			function configureBattleChipControls() {
+				let flavorSelect = document.getElementById('battlechip-flavor');
+				let chipInput = document.getElementById('battlechip-id');
+				let status = document.getElementById('battlechip-status');
+				if (!flavorSelect || !chipInput || !status) {
+					return false;
+				}
+				let flavor = 'off';
+				let chipId = '0000';
+				try {
+					let storedFlavor = window.localStorage.getItem('gbajs2.battleChipGate');
+					if (['off', 'battlechip', 'progress', 'beast', 'beast-us'].indexOf(storedFlavor) >= 0) {
+						flavor = storedFlavor;
+					}
+					let storedChipId = window.localStorage.getItem('gbajs2.battleChipId');
+					if (typeof storedChipId === 'string' && /^(?:0x)?[0-9a-f]{1,4}$/i.test(storedChipId)) {
+						chipId = parseInt(storedChipId.replace(/^0x/i, ''), 16)
+							.toString(16).toUpperCase().padStart(4, '0');
+					}
+				} catch (error) {
+					// The peripheral remains configurable for this page without storage.
+				}
+				flavorSelect.value = flavor;
+				chipInput.value = chipId;
+				if (gba && gba.sio) {
+					gba.sio.setBattleChipGate(flavor);
+					gba.sio.setBattleChipId(parseInt(chipId, 16));
+				}
+				status.textContent = flavor === 'off'
+					? '芯片门未启用。'
+					: '已选择 ' + flavorSelect.options[flavorSelect.selectedIndex].text + '；若游戏已启动，请重新开始后再识别外设。';
+				return true;
+			}
+
+			function setBattleChipGateFlavor(flavor) {
+				let flavorSelect = document.getElementById('battlechip-flavor');
+				let status = document.getElementById('battlechip-status');
+				if (['off', 'battlechip', 'progress', 'beast', 'beast-us'].indexOf(flavor) < 0) {
+					return false;
+				}
+				if (gba && gba.sio && !gba.sio.setBattleChipGate(flavor)) {
+					return false;
+				}
+				if (flavorSelect) {
+					flavorSelect.value = flavor;
+				}
+				try {
+					window.localStorage.setItem('gbajs2.battleChipGate', flavor);
+				} catch (error) {
+					// Keep the selected model active for this session.
+				}
+				if (status) {
+					status.textContent = gba && gba.mmu && gba.mmu.cart
+						? '芯片门设置已更改；请重新开始游戏，让它在标题画面前识别外设。'
+						: (flavor === 'off' ? '芯片门未启用。' : '设置已保存；载入游戏后会启用所选芯片门。');
+				}
+				return true;
+			}
+
+			function setBattleChipIdFromInput() {
+				let input = document.getElementById('battlechip-id');
+				let status = document.getElementById('battlechip-status');
+				let match = input && String(input.value || '').trim().match(/^(?:0x)?([0-9a-f]{1,4})$/i);
+				if (!match) {
+					if (status) {
+						status.textContent = '芯片 ID 请输入 1 到 4 位十六进制数字。';
+					}
+					return false;
+				}
+				let chipId = parseInt(match[1], 16);
+				if (gba && gba.sio && !gba.sio.setBattleChipId(chipId)) {
+					return false;
+				}
+				input.value = chipId.toString(16).toUpperCase().padStart(4, '0');
+				try {
+					window.localStorage.setItem('gbajs2.battleChipId', input.value);
+				} catch (error) {
+					// Keep the chip ID active for this session.
+				}
+				let flavor = document.getElementById('battlechip-flavor');
+				if (status) {
+					status.textContent = flavor && flavor.value !== 'off'
+						? '芯片 ID 0x' + input.value + ' 已设置；游戏下次读取芯片时会收到此 ID。'
+						: '芯片 ID 已保存；先选择一种芯片门即可使用。';
+				}
+				return true;
+			}
+
+			function queueEReaderCardFile(file) {
+				let picker = document.getElementById('ereader-card-file');
+				let status = document.getElementById('ereader-card-status');
+				if (picker) {
+					picker.value = '';
+				}
+				if (!file || !status) {
+					return;
+				}
+				let cartridge = gba && gba.mmu && gba.mmu.cart;
+				if (!cartridge || !cartridge.ereader) {
+					status.textContent = '请先载入 e-Reader 游戏。';
+					return;
+				}
+			if (typeof file.size !== 'number' || GameBoyAdvanceEReader.CARD_SIZES.indexOf(file.size) < 0) {
+					status.textContent = '卡片文件大小不受支持，请选择 e-Reader .bin 或 .raw 点码文件。';
+					return;
+				}
+				status.textContent = '正在读取卡片…';
+				let reader;
+				try {
+					reader = new FileReader();
+				} catch (error) {
+					status.textContent = '浏览器无法读取所选文件。';
+					return;
+				}
+				reader.onload = function (event) {
+					if (!gba || !gba.mmu || gba.mmu.cart !== cartridge) {
+						status.textContent = '游戏已切换，请重新选择卡片。';
+						return;
+					}
+					if (gba.mmu.queueEReaderCard(new Uint8Array(event.target.result))) {
+						status.textContent = '卡片已加入扫描队列。请在游戏中选择“扫描卡片”。';
+					} else {
+						status.textContent = '无法载入：卡片格式不受支持，或扫描队列已满。';
+					}
+				};
+				reader.onerror = function () {
+					status.textContent = '无法读取所选卡片文件。';
+				};
+				reader.readAsArrayBuffer(file);
+			}
+
 			function beginKeyboardRemap(keyId) {
 				if (!gba || !gba.keypad) {
 					return;
@@ -319,14 +538,187 @@
 					}
 					gba.keypad.pollGamepads();
 					if (gba.keypad.remappingGamepadId) {
-						if (typeof window.requestAnimationFrame === 'function') {
-							window.requestAnimationFrame(pollForGamepadMapping);
-						} else {
-							window.setTimeout(pollForGamepadMapping, 16);
-						}
+						// The emulation loop already polls once per frame while running.
+						// A modest timer keeps capture available while paused without
+						// adding another getGamepads() call on every animation frame.
+						window.setTimeout(pollForGamepadMapping, 50);
 					}
 				}
 				pollForGamepadMapping();
+			}
+
+			function setGamepadAxisThreshold(value) {
+				if (gba && gba.keypad) {
+					gba.keypad.setGamepadAxisThreshold(value);
+				}
+			}
+
+			function selectGamepadProfile(profileId) {
+				if (gba && gba.keypad) {
+					gba.keypad.selectGamepadProfile(profileId);
+				}
+			}
+
+			function downloadSelectedGamepadProfile() {
+				if (!gba || !gba.keypad) {
+					return false;
+				}
+				let objectUrl = null;
+				let anchor = null;
+				let parent = null;
+				let attached = false;
+				try {
+					let serialized = gba.keypad.exportGamepadProfile(
+						gba.keypad.selectedGamepadProfileId
+					);
+					let urlApi = window.URL || window.webkitURL;
+					if (!urlApi || typeof urlApi.createObjectURL !== 'function') {
+						throw new Error('浏览器下载功能不可用');
+					}
+					objectUrl = urlApi.createObjectURL(
+						new Blob([serialized], { type: 'application/json' })
+					);
+					anchor = document.createElement('a');
+					anchor.href = objectUrl;
+					anchor.download = 'gbajs2-gamepad-profile.gbapad.json';
+					parent = document.body || document.documentElement;
+					if (!parent || typeof anchor.click !== 'function') {
+						throw new Error('浏览器下载功能不可用');
+					}
+					parent.appendChild(anchor);
+					attached = true;
+					anchor.click();
+					parent.removeChild(anchor);
+					attached = false;
+					if (typeof urlApi.revokeObjectURL === 'function') {
+						(window.setTimeout || setTimeout)(function () {
+							urlApi.revokeObjectURL(objectUrl);
+						}, 10000);
+					}
+					setGamepadProfileStatus('已导出所选手柄的按键配置。文件不包含设备标识。');
+					return true;
+				} catch (error) {
+					if (attached && anchor && parent) {
+						parent.removeChild(anchor);
+					}
+					let urlApi = window.URL || window.webkitURL;
+					if (objectUrl && urlApi && typeof urlApi.revokeObjectURL === 'function') {
+						urlApi.revokeObjectURL(objectUrl);
+					}
+					setGamepadProfileStatus('无法导出手柄配置：' + (error.message || error));
+					return false;
+				}
+			}
+
+			function readGamepadProfileFile(file) {
+				if (typeof file.text === 'function') {
+					return file.text();
+				}
+				return new Promise(function (resolve, reject) {
+					let reader = new FileReader();
+					reader.onload = function () { resolve(String(reader.result || '')); };
+					reader.onerror = function () { reject(reader.error || new Error('无法读取手柄配置文件')); };
+					reader.readAsText(file);
+				});
+			}
+
+			function setGamepadProfileStatus(message) {
+				let status = document.getElementById('gamepad-profile-status');
+				if (status) {
+					status.textContent = message;
+				}
+			}
+
+			function restoreGamepadProfileFile(file) {
+				if (!file) {
+					return Promise.resolve(false);
+				}
+				if (!gba || !gba.keypad || !gba.keypad.selectedGamepadProfileId) {
+					setGamepadProfileStatus('请先连接并选择要应用配置的手柄。');
+					return Promise.resolve(false);
+				}
+				let profileId = gba.keypad.selectedGamepadProfileId;
+				if (!gba.keypad.getGamepadByProfileId(profileId)) {
+					setGamepadProfileStatus('所选手柄已断开，请重新连接后再导入。');
+					return Promise.resolve(false);
+				}
+				if (Number.isFinite(file.size) && file.size > 16 * 1024) {
+					setGamepadProfileStatus('配置文件超过 16 KiB，无法导入。');
+					return Promise.resolve(false);
+				}
+				return readGamepadProfileFile(file).then(function (serialized) {
+					let profile = gba.keypad.decodeGamepadProfile(serialized);
+					let confirmed = window.gbajs2Confirm(
+						'这会替换当前选中手柄的按键映射和摇杆死区。配置文件不含设备标识；如果手柄型号不同，按键位置可能不匹配。',
+						'导入手柄配置'
+					);
+					return Promise.resolve(confirmed).then(function (accepted) {
+						if (!accepted) {
+							setGamepadProfileStatus('已取消导入；手柄映射未更改。');
+							return false;
+						}
+						if (
+							gba.keypad.selectedGamepadProfileId !== profileId ||
+							!gba.keypad.getGamepadByProfileId(profileId)
+						) {
+							setGamepadProfileStatus('所选手柄已变化，请重新选择后导入。');
+							return false;
+						}
+						if (!gba.keypad.applyGamepadProfile(profile, profileId)) {
+							setGamepadProfileStatus('所选手柄已断开，配置未应用。');
+							return false;
+						}
+						setGamepadProfileStatus('已应用配置。若浏览器提供手柄标识且本机存储可用，映射会保存在此浏览器。');
+						return true;
+					});
+				}).catch(function (error) {
+					setGamepadProfileStatus('无法导入手柄配置：' + (error.message || error));
+					return false;
+				});
+			}
+
+			function resetSelectedGamepadProfile() {
+				if (!gba || !gba.keypad) {
+					return Promise.resolve(false);
+				}
+				let keypad = gba.keypad;
+				let profileId = keypad.selectedGamepadProfileId;
+				if (!profileId || !keypad.getGamepadByProfileId(profileId)) {
+					setGamepadProfileStatus('请先连接并选择要恢复的手柄。');
+					return Promise.resolve(false);
+				}
+			let confirmed;
+			try {
+				confirmed = window.gbajs2Confirm(
+					'恢复所选手柄的默认状态？该手柄的自定义映射和独立死区会清除；未知布局的按键将恢复为未映射。键盘和其他手柄配置不变。',
+					'恢复所选手柄'
+				);
+			} catch (error) {
+				setGamepadProfileStatus('无法打开确认窗口，手柄配置未更改。');
+				return Promise.resolve(false);
+			}
+			return Promise.resolve(confirmed).then(function (accepted) {
+				if (!accepted) {
+					setGamepadProfileStatus('已取消恢复；手柄配置未更改。');
+					return false;
+				}
+				if (
+					keypad.selectedGamepadProfileId !== profileId ||
+					!keypad.getGamepadByProfileId(profileId)
+				) {
+					setGamepadProfileStatus('所选手柄已变化，请重新选择后恢复。');
+					return false;
+				}
+				if (!keypad.resetGamepadProfile(profileId)) {
+					setGamepadProfileStatus('所选手柄已断开，配置未更改。');
+					return false;
+				}
+				setGamepadProfileStatus('已恢复所选手柄默认状态。');
+				return true;
+			}).catch(function (error) {
+				setGamepadProfileStatus('恢复手柄配置失败：' + (error.message || error));
+				return false;
+			});
 			}
 
 			function restoreDefaultMappings() {
@@ -347,15 +739,18 @@
 					isRunning: function () {
 						let console = debuggerConsole();
 						return console
-							? !!console.stillRunning
+							? !!(
+								console.stillRunning ||
+								(gba.running && !gba.paused)
+							)
 							: !!(gba.running && !gba.paused);
 					},
 					pause: function () {
 						let console = debuggerConsole();
 						if (console) {
-							console.pause();
+							return console.pause();
 						} else {
-							gba.pause();
+							return gba.pause();
 						}
 					},
 					resume: function () {
@@ -370,6 +765,7 @@
 			}
 
 			window.onload = function () {
+				configureBattleChipControls();
 				if (gba && FileReader) {
 					stateSlots = new GameBoyAdvanceStateSlots(
 						gba,
@@ -383,16 +779,20 @@
 					);
 					gba.savedataStorage = batterySaveStore;
 					gba.onSavedataStored = refreshBatterySaveList;
+					gba.onSavedataTypeChanged = refreshBatterySaveList;
 					gba.onSavedataStoreError = function () {
-						setSavedataStatus(
-							'本机存档写入失败，进度仍保留在当前游戏中。请检查浏览器存储空间或权限；恢复存储后，运行游戏会自动重试。'
+						setSavedataStatus(gba.savedataRestoreFailure
+							? savedataRestoreFailureMessage()
+							: gba.savedataStoreConflict
+								? '这份存档已在另一个标签页更新。为防止覆盖，当前页已暂停自动保存，游戏进度仍在本页。请先导出 .sav 备份，再导入要保留的存档。'
+								: '本机存档写入失败，进度仍保留在当前游戏中。请检查浏览器存储空间或权限；恢复存储后，运行游戏会自动重试。'
 						);
 					};
 					gba.onSavedataStoreRecovered = function () {
 						let status = document.getElementById('savedata-status');
 						if (
 							status &&
-							/^(本机存档写入失败|无法切换游戏：当前进度|无法重置：当前进度)/.test(
+							/^(本机旧存档无法读取|本机存档无法恢复|本机存档无法安全定位|这份存档已在另一个标签页更新|本机存档写入失败|存档已载入，但本机自动保存失败|无法切换游戏：当前进度|无法重置：当前进度)/.test(
 								status.textContent
 							)
 						) {
@@ -415,7 +815,7 @@
 
 					gba.logLevel = gba.LOG_ERROR;
 
-					gba.setBios(biosBin);
+					gba.setBios(emibiosBin, true);
 					if (!gba.audio.context) {
 						// Remove the sound box if sound isn't available
 						let soundbox = document.getElementById('sound');
@@ -443,10 +843,32 @@
 				if (!e) {
 					return;
 				}
-				let removeSelf = function () {
+				let consolePanel = document.getElementById('console');
+				if (consolePanel && consolePanel.classList) {
+					if (nextId === 'ingame') {
+						consolePanel.classList.remove('console-idle');
+					} else if (nextId === 'preload') {
+						consolePanel.classList.add('console-idle');
+					}
+				}
+				let transitionTimer = null;
+				let finished = false;
+				let removeSelf = function (event) {
+					if (event && event.target && event.target !== e) {
+						return;
+					}
+					if (finished) {
+						return;
+					}
+					finished = true;
+					if (transitionTimer !== null) {
+						clearTimeout(transitionTimer);
+						transitionTimer = null;
+					}
 					if (kill) {
 						e.parentElement.removeChild(e);
 					} else {
+						e.hidden = true;
 						e.setAttribute('class', 'dead');
 						e.removeEventListener(
 							'webkitTransitionEnd',
@@ -456,9 +878,12 @@
 						e.removeEventListener('transitionend', removeSelf);
 					}
 					if (e2) {
+						e2.hidden = false;
 						e2.setAttribute('class', 'hidden');
 						setTimeout(function () {
 							e2.removeAttribute('class');
+							e2.removeAttribute('inert');
+							e2.removeAttribute('aria-hidden');
 						}, 0);
 					}
 				};
@@ -467,6 +892,88 @@
 				e.addEventListener('oTransitionEnd', removeSelf, false);
 				e.addEventListener('transitionend', removeSelf, false);
 				e.setAttribute('class', 'hidden');
+				e.setAttribute('inert', '');
+				e.setAttribute('aria-hidden', 'true');
+				transitionTimer = setTimeout(removeSelf, 250);
+			}
+
+			function readLocalFileBuffer(file, maximumSize, tooLargeMessage) {
+				if (
+					file &&
+					typeof file.size === 'number' &&
+					Number.isFinite(file.size) &&
+					file.size > maximumSize
+				) {
+					return Promise.reject(new RangeError(tooLargeMessage));
+				}
+				if (file && typeof file.arrayBuffer === 'function') {
+					try {
+						return Promise.resolve(file.arrayBuffer());
+					} catch (error) {
+						return Promise.reject(new Error('无法读取所选文件'));
+					}
+				}
+				return new Promise(function (resolve, reject) {
+					let reader;
+					try {
+						reader = new FileReader();
+					} catch (error) {
+						reject(new Error('浏览器无法读取所选文件'));
+						return;
+					}
+					reader.onload = function () { resolve(reader.result); };
+					reader.onerror = function () { reject(new Error('无法读取所选文件')); };
+					reader.onabort = function () { reject(new Error('读取文件已取消')); };
+					try {
+						reader.readAsArrayBuffer(file);
+					} catch (error) {
+						reject(new Error('无法读取所选文件'));
+					}
+				});
+			}
+
+			function selectRomPatch(file) {
+				let picker = document.getElementById('rom-patch-loader');
+				let status = document.getElementById('rom-patch-status');
+				if (picker) {
+					picker.value = '';
+				}
+				if (!file || !status) {
+					return;
+				}
+				let generation = ++romPatchSelectionGeneration;
+				pendingRomPatch = null;
+				romPatchLoading = true;
+				status.textContent = '正在读取补丁…';
+				readLocalFileBuffer(
+					file,
+					GBARomPatch.MAX_PATCH_SIZE,
+					'补丁文件超过 64 MiB 上限。'
+				).then(function (buffer) {
+					if (generation !== romPatchSelectionGeneration) {
+						return;
+					}
+					let format = GBARomPatch.getFormat(buffer);
+					if (!format) {
+						throw new Error('补丁格式不受支持，请选择 IPS、UPS 或 BPS 文件。');
+					}
+					pendingRomPatch = {
+						buffer: buffer,
+						format: format,
+						name: file.name || (format + ' 补丁')
+					};
+					status.textContent = '已选补丁：' + pendingRomPatch.name + '。选择游戏后应用。';
+				}).catch(function (error) {
+					if (generation === romPatchSelectionGeneration) {
+						status.textContent = error && error.message
+							? error.message
+							: '无法读取补丁文件。';
+					}
+				}).then(function () {
+					if (generation === romPatchSelectionGeneration) {
+						romPatchLoading = false;
+					}
+				});
 			}
 
 			function run(file) {
@@ -476,12 +983,40 @@
 				let dead = document.getElementById('loader');
 				dead.value = '';
 				let load = document.getElementById('select');
+				let romStatus = document.getElementById('rom-load-status');
+				let patchStatus = document.getElementById('rom-patch-status');
+				if (romPatchLoading) {
+					romStatus.textContent = '补丁还在读取，请稍后再选择游戏。';
+					romStatus.hidden = false;
+					return;
+				}
+				romStatus.hidden = true;
+				romStatus.textContent = '';
 				load.textContent = '正在加载…';
 				load.removeAttribute('onclick');
 				let pause = document.getElementById('pause');
 				pause.textContent = '暂停';
-				gba.loadRomFromFile(file, function (result) {
+				let selectedPatch = pendingRomPatch;
+				let appliedPatch = null;
+				let finishRomLoad = function (result, error) {
 					if (result) {
+						setSavedataStatus(gba.savedataRestoreFailure
+							? savedataRestoreFailureMessage()
+							: ''
+						);
+						romStatus.hidden = true;
+						let activePatchStatus = document.getElementById('rom-patch-active-status');
+						if (appliedPatch && activePatchStatus) {
+							activePatchStatus.textContent = '已应用 ' + appliedPatch.format + ' 补丁：' + appliedPatch.name + '。存档与原版游戏分开保存。';
+							activePatchStatus.hidden = false;
+						} else if (activePatchStatus) {
+							activePatchStatus.hidden = true;
+							activePatchStatus.textContent = '';
+						}
+						if (selectedPatch && pendingRomPatch === selectedPatch) {
+							pendingRomPatch = null;
+							patchStatus.textContent = '补丁已应用。';
+						}
 						let pending = Promise.resolve();
 						for (let i = 0; i < runCommands.length; ++i) {
 							pending = pending.then(runCommands[i]);
@@ -489,6 +1024,7 @@
 						runCommands = [];
 						let start = function () {
 							configureBoktaiControls();
+							configureEReaderControls();
 							fadeOut('preload', 'ingame');
 							fadeOut('instructions', null, true);
 							gba.runStable();
@@ -503,6 +1039,21 @@
 							setSavedataStatus(
 								'无法切换游戏：当前进度尚未写入本机存档。请检查存储空间或权限，点“继续”重试保存成功后再切换。'
 							);
+						} else {
+							if (
+								romStatus.hidden ||
+								/^(正在应用|正在检查)/.test(romStatus.textContent)
+							) {
+								romStatus.textContent = error && error.code === 'GBA_ROM_TOO_LARGE'
+									? '游戏文件超过 GBA 卡带的 32 MiB 容量上限，未读取。'
+									: error && error.message
+										? error.message
+										: '无法加载游戏文件，请选择有效的 .gba 游戏或包含单个 .gba 游戏的 ZIP 文件。';
+								romStatus.hidden = false;
+							}
+							if (pause && gba) {
+								pause.textContent = gba.paused ? '继续' : '暂停';
+							}
 						}
 						load.textContent = '加载失败';
 						setTimeout(function () {
@@ -512,7 +1063,45 @@
 							};
 						}, 3000);
 					}
-				});
+				};
+				let loadRomFile = function (romFile) {
+					if (!selectedPatch) {
+						gba.loadRomFromFile(romFile, finishRomLoad);
+						return;
+					}
+					romStatus.textContent = '正在应用 ' + selectedPatch.format + ' 补丁…';
+					romStatus.hidden = false;
+					readLocalFileBuffer(
+						romFile,
+						GBARomPatch.MAX_ROM_SIZE,
+						'游戏文件超过 GBA 卡带的 32 MiB 容量上限。'
+					).then(function (source) {
+						let patched = GBARomPatch.apply(source, selectedPatch.buffer);
+						appliedPatch = selectedPatch;
+						gba.loadRomFromBuffer(patched, finishRomLoad);
+					}).catch(function (error) {
+						romStatus.textContent = error && error.message
+							? error.message
+							: '补丁无法应用到所选游戏。';
+						romStatus.hidden = false;
+						finishRomLoad(false, error);
+					});
+				};
+				if (GBARomArchive.isZipFile(file)) {
+					romStatus.textContent = '正在检查 ZIP 文件…';
+					romStatus.hidden = false;
+					GBARomArchive.extractGbaRom(file).then(function (romBlob) {
+						loadRomFile(romBlob);
+					}).catch(function (error) {
+						romStatus.textContent = error && error.message
+							? error.message
+							: '无法读取 ZIP 文件';
+						romStatus.hidden = false;
+						finishRomLoad(false);
+					});
+				} else {
+					loadRomFile(file);
+				}
 			}
 
 			function loadBiosFromFile(file) {
@@ -584,12 +1173,24 @@
 					'存档已选中，选择游戏后会自动导入。'
 				);
 				runCommands.push(function () {
+					let importError = null;
 					setSavedataStatus('正在导入存档…');
-					return gba.loadSavedataFromFile(file).then(function (loaded) {
+					return gba.loadSavedataFromFile(file, function (error) {
+						importError = error;
+					}).then(function (loaded) {
+						if (!loaded) {
+							setSavedataStatus(
+								savedataImportFailureMessage(file, importError)
+							);
+							return false;
+						}
+						let sizeNote = savedataImportSizeNote(file);
+						let stored = gba.flushPendingSavedata();
 						setSavedataStatus(
-							loaded
-							? '存档已导入。'
-							: '存档导入失败，请检查游戏与存档文件。'
+							(stored
+								? '存档已导入并保存到本机。'
+								: '存档已载入，但本机自动保存失败；请导出 .sav 备份。') +
+								sizeNote
 						);
 						return loaded;
 					});
@@ -612,64 +1213,152 @@
 					setSavedataStatus('请先等待当前存档操作完成。');
 					return Promise.resolve(false);
 				}
-				if (!window.confirm(confirmationMessage || '导入会替换当前游戏的电池存档，继续吗？')) {
-					return Promise.resolve(false);
-				}
-
-				let execution = stateSlotExecutionController();
-				let resumeAfterImport = execution.isRunning();
-				if (resumeAfterImport) {
-					execution.pause();
-				}
-				setStateSlotBusy(true, 'savedata');
-				let pauseButton = document.getElementById('pause');
-				if (pauseButton) {
-					pauseButton.disabled = true;
-				}
-				setSavedataStatus('正在导入当前游戏的电池存档…');
-
-				return gba.loadSavedataFromFile(file)
-					.then(function (loaded) {
-						if (!loaded) {
-							setSavedataStatus('导入失败，当前游戏的存档未更改。');
-							return false;
-						}
-						setSavedataStatus(
-							gba.storeSavedata()
-								? '电池存档已导入并保存到本机。'
-								: '存档已载入，但本机自动保存失败；请导出 .sav 备份。'
-						);
-						refreshBatterySaveList();
-						return true;
-					})
-					.catch(function (error) {
-						setSavedataStatus('存档导入失败：' + (error.message || error));
+				return Promise.resolve(window.gbajs2Confirm(
+					confirmationMessage || '导入会替换当前游戏的电池存档，继续吗？',
+					'导入并覆盖'
+				)).then(function (confirmed) {
+					if (!confirmed) {
+						setSavedataStatus('已取消导入；当前游戏存档未更改。');
 						return false;
+					}
+
+					let execution = stateSlotExecutionController();
+					let resumeAfterImport = execution.isRunning();
+					if (resumeAfterImport) {
+						execution.pause();
+					}
+					setStateSlotBusy(true, 'savedata');
+					let pauseButton = document.getElementById('pause');
+					if (pauseButton) {
+						pauseButton.disabled = true;
+					}
+					setSavedataStatus('正在导入当前游戏的电池存档…');
+
+					let importError = null;
+					return gba.loadSavedataFromFile(file, function (error) {
+						importError = error;
 					})
-					.then(function (loaded) {
-						setStateSlotBusy(false);
-						let resumeError = null;
-						if (resumeAfterImport) {
-							try {
-								execution.resume();
-							} catch (error) {
-								resumeError = error;
+						.then(function (loaded) {
+							if (!loaded) {
+								setSavedataStatus(
+									savedataImportFailureMessage(file, importError)
+								);
+								return false;
 							}
-						}
-						if (pauseButton) {
-							pauseButton.textContent = execution.isRunning() ? '暂停' : '继续';
-						}
-						if (resumeError) {
-							setSavedataStatus('存档已处理，但游戏未能继续运行，请手动点击“继续”。');
-						}
-						return loaded;
-					});
+							let sizeNote = savedataImportSizeNote(file);
+							let stored = gba.flushPendingSavedata();
+							setSavedataStatus(
+								(stored
+									? '电池存档已导入并保存到本机。'
+									: '存档已载入，但本机自动保存失败；请导出 .sav 备份。') +
+									sizeNote
+							);
+							refreshBatterySaveList();
+							return true;
+						})
+						.catch(function (error) {
+							setSavedataStatus(
+								savedataImportFailureMessage(file, error)
+							);
+							return false;
+						})
+						.then(function (loaded) {
+							setStateSlotBusy(false);
+							let resumeError = null;
+							if (resumeAfterImport) {
+								try {
+									execution.resume();
+								} catch (error) {
+									resumeError = error;
+								}
+							}
+							if (pauseButton) {
+								pauseButton.textContent = execution.isRunning() ? '暂停' : '继续';
+							}
+							if (resumeError) {
+								setSavedataStatus('存档已处理，但游戏未能继续运行，请手动点击“继续”。');
+							}
+							return loaded;
+						});
+				});
 			}
 
 			function setSavedataStatus(message) {
 				let status = document.getElementById('savedata-status');
 				status.textContent = message;
 				status.hidden = !message;
+			}
+
+			function savedataRestoreFailureMessage() {
+				let failure = gba && gba.savedataRestoreFailure;
+				if (failure && failure.reason === 'storage') {
+					return '本机存档无法恢复：浏览器本机存储当前不可用，已暂停自动写入以保护原记录。请检查浏览器存储空间或权限；恢复后可重新载入游戏，或导入有效的 .sav。当前进度仍保留在内存中。';
+				}
+				if (failure && failure.unknown) {
+					return '本机存档无法安全定位，已暂停自动写入以保护原记录。请刷新后重新载入游戏，或先导出 .sav 备份；当前进度仍保留在内存中。';
+				}
+				return '本机旧存档无法读取，已暂停自动写入以保护原存档。请展开“本机电池存档”处理损坏记录，或导入有效的 .sav；当前游戏进度仍保留在内存中。';
+			}
+
+			function savedataImportFailureMessage(file, error) {
+				let message = error && error.message ? String(error.message) : '';
+				let tooSmall = message.match(
+					/too small for this cartridge's (\d+) byte save memory/i
+				);
+				if (tooSmall) {
+					let expectedSize = Number(tooSmall[1]);
+					let actualSize = file && Number.isSafeInteger(file.size)
+						? file.size
+						: null;
+					return '存档文件太小：当前游戏需要 ' + expectedSize +
+						' 字节' +
+						(actualSize === null ? '' : '，所选文件为 ' + actualSize + ' 字节') +
+						'。原存档未更改。';
+				}
+				if (/cartridge changed/i.test(message)) {
+					return '载入游戏已切换，未导入此存档；原存档未更改。';
+				}
+				if (/cancelled|aborted/i.test(message)) {
+					return '文件读取已取消；原存档未更改。';
+				}
+				if (/could not read savedata file/i.test(message)) {
+					return '无法读取存档文件，请检查文件后重试；原存档未更改。';
+				}
+				return '存档导入失败，请检查游戏与存档文件；原存档未更改。';
+			}
+
+			function downloadCurrentSavedata() {
+				let downloaded = !!(
+					gba &&
+					typeof gba.downloadSavedata === 'function' &&
+					gba.downloadSavedata()
+				);
+				setSavedataStatus(
+					downloaded
+						? '已开始导出 .sav 文件，请在浏览器下载列表中确认。'
+						: '未能开始导出 .sav 文件；当前游戏可能还没有电池存档。'
+				);
+				return downloaded;
+			}
+
+			function savedataImportSizeNote(file) {
+				if (
+					!file ||
+					!Number.isSafeInteger(file.size) ||
+					!gba ||
+					(typeof gba.getSavedataExportView !== 'function' &&
+						typeof gba.getSavedataView !== 'function')
+				) {
+					return '';
+				}
+				let saveView = typeof gba.getSavedataExportView === 'function'
+					? gba.getSavedataExportView()
+					: gba.getSavedataView();
+				if (!saveView || file.size <= saveView.byteLength) {
+					return '';
+				}
+				return '（文件 ' + file.size + ' 字节，当前游戏存档容量为 ' +
+					saveView.byteLength + ' 字节；多余部分未导入，原始文件未修改。）';
 			}
 
 			function setIodineSaveStatus(message) {
@@ -981,72 +1670,219 @@
 				}
 			}
 
+			function downloadBatterySaveBackup() {
+				if (!batterySaveStore) {
+					setBatterySaveStatus('本机存档管理不可用。');
+					return false;
+				}
+				let objectUrl = null;
+				let anchor = null;
+				let parent = null;
+				let attached = false;
+				try {
+					let backup = batterySaveStore.exportBackup();
+					let blob = new Blob([backup], { type: 'application/json' });
+					let urlApi = window.URL || window.webkitURL;
+					if (!urlApi || typeof urlApi.createObjectURL !== 'function') {
+						throw new Error('浏览器下载功能不可用');
+					}
+					objectUrl = urlApi.createObjectURL(blob);
+					anchor = document.createElement('a');
+					anchor.href = objectUrl;
+					anchor.download = 'gbajs2-saves-' +
+						new Date().toISOString().slice(0, 10) + '.gbasaves.json';
+					parent = document.body || document.documentElement;
+					if (!parent || typeof anchor.click !== 'function') {
+						throw new Error('浏览器下载功能不可用');
+					}
+					parent.appendChild(anchor);
+					attached = true;
+					anchor.click();
+					parent.removeChild(anchor);
+					attached = false;
+					let savedUrl = objectUrl;
+					if (typeof urlApi.revokeObjectURL === 'function') {
+						(window.setTimeout || setTimeout)(function () {
+							urlApi.revokeObjectURL(savedUrl);
+						}, 10000);
+					}
+					objectUrl = null;
+					setBatterySaveStatus('全部 ' + JSON.parse(backup).saves.length + ' 份存档已导出为备份文件。');
+					return true;
+				} catch (error) {
+					if (attached && anchor && parent) {
+						parent.removeChild(anchor);
+					}
+					let urlApi = window.URL || window.webkitURL;
+					if (objectUrl && urlApi && urlApi.revokeObjectURL) {
+						urlApi.revokeObjectURL(objectUrl);
+					}
+					setBatterySaveStatus('无法导出存档备份：' + (error.message || error));
+					return false;
+				}
+			}
+
+			function readBackupFileText(file) {
+				if (typeof file.text === 'function') {
+					return file.text();
+				}
+				return new Promise(function (resolve, reject) {
+					let reader = new FileReader();
+					reader.onload = function () { resolve(String(reader.result || '')); };
+					reader.onerror = function () { reject(reader.error || new Error('无法读取备份文件')); };
+					reader.readAsText(file);
+				});
+			}
+
+			function restoreBatterySaveBackup(file) {
+				if (!file) {
+					return Promise.resolve(false);
+				}
+				if (!batterySaveStore || stateSlotBusy || gbajs2StateRestoreInProgress) {
+					setBatterySaveStatus('当前操作完成后再恢复存档备份。');
+					return Promise.resolve(false);
+				}
+				if (gba && gba.hasRom && gba.hasRom()) {
+					setBatterySaveStatus('请先退出当前游戏，再恢复整包存档；这样不会覆盖正在运行的游戏进度。');
+					return Promise.resolve(false);
+				}
+				if (Number.isFinite(file.size) && file.size > 32 * 1024 * 1024) {
+					setBatterySaveStatus('备份文件超过 32 MiB，无法恢复。');
+					return Promise.resolve(false);
+				}
+				return readBackupFileText(file).then(function (backupText) {
+					let entries = batterySaveStore.decodeBackup(backupText);
+					if (!entries.length) {
+						setBatterySaveStatus('备份文件中没有电池存档。');
+						return false;
+					}
+					let confirmed = window.gbajs2Confirm(
+						'备份包含 ' + entries.length + ' 份存档。恢复只会补入本机缺少的版本，不会覆盖现有存档。确认后请重新载入对应游戏。',
+						'恢复存档备份'
+					);
+					return Promise.resolve(confirmed).then(function (accepted) {
+						if (!accepted) {
+							setBatterySaveStatus('已取消恢复；本机存档未更改。');
+							return false;
+						}
+						if (stateSlotBusy || gbajs2StateRestoreInProgress) {
+							setBatterySaveStatus('当前操作完成后再恢复存档备份。');
+							return false;
+						}
+						if (gba && gba.hasRom && gba.hasRom()) {
+							setBatterySaveStatus('请先退出当前游戏，再恢复整包存档；这样不会覆盖正在运行的游戏进度。');
+							return false;
+						}
+						let result = batterySaveStore.restoreBackup(backupText);
+						setBatterySaveStatus(
+							'已恢复 ' + result.restored + ' 份；已有 ' +
+							(result.unchanged + result.skipped) + ' 份保持不变。'
+						);
+						refreshBatterySaveList();
+						return true;
+					});
+				}).catch(function (error) {
+					setBatterySaveStatus('无法恢复存档备份：' + (error.message || error));
+					return false;
+				});
+			}
+
 			function removeBatterySave(code, identity) {
 				if (!batterySaveStore || stateSlotBusy) {
 					return false;
 				}
-			let gameLabel = code.replace(/[^\x20-\x7e]/g, '�') || '无产品代码的游戏';
-			if (identity) {
-				gameLabel += '（ROM ' + identity.slice(-8) + '）';
-			} else {
-				gameLabel += '（旧版共享存档）';
-			}
-				if (!window.confirm('永久删除 ' + gameLabel + ' 的本机电池存档？此操作无法撤销。')) {
-					return false;
+				let gameLabel = code.replace(/[^\x20-\x7e]/g, '�') || '无产品代码的游戏';
+				if (identity) {
+					gameLabel += '（ROM ' + identity.slice(-8) + '）';
+				} else {
+					gameLabel += '（旧版共享存档）';
 				}
 				let currentCart = gba && gba.mmu && gba.mmu.cart;
-			let removingCurrentGame = !!(
-				currentCart &&
-				currentCart.code === code &&
-				(identity
-					? gba.saveRomIdentity === identity
-					: gba.savedataSource === 'legacy')
-			);
-				let execution = removingCurrentGame ? stateSlotExecutionController() : null;
-				let resumeAfter = !!(execution && execution.isRunning());
-				let removed = false;
-				try {
-					if (resumeAfter) {
-						execution.pause();
-					}
-					if (identity) {
-						batterySaveStore.remove(code, identity);
-					} else {
-						batterySaveStore.remove(code);
-					}
-					if (removingCurrentGame && gba.mmu.save) {
-						let save = gba.mmu.save;
-						if (typeof save.replaceData === 'function') {
-							save.replaceData(new ArrayBuffer(save.buffer.byteLength));
-						}
-						new Uint8Array(save.buffer).fill(0xff);
-						if (typeof save.writePending === 'boolean') {
-							save.writePending = false;
-						}
-						if (gba.mmu.flushSave) {
-							gba.mmu.flushSave();
-						}
-						gba.seenSave = false;
-					}
-					setBatterySaveStatus(
-						removingCurrentGame
-							? gameLabel + '的电池存档已删除，当前游戏中的存档数据也已清空。'
-							: gameLabel + '的本机电池存档已删除。'
-					);
-					removed = true;
-				} catch (error) {
-					setBatterySaveStatus('无法删除存档：' + (error.message || error));
-				} finally {
-					if (resumeAfter) {
-						try {
-							execution.resume();
-						} catch (error) {
-							setBatterySaveStatus('存档已处理，但游戏未能继续运行，请手动点击“继续”。');
-						}
-					}
-					refreshBatterySaveList();
+				let restoreFailure = gba && gba.savedataRestoreFailure;
+				let removingFailedRestore = !!(
+					restoreFailure &&
+					restoreFailure.code === code &&
+					(identity
+						? restoreFailure.identity === identity
+						: restoreFailure.legacy === true)
+				);
+				let removingCurrentGame = !!(
+					currentCart &&
+					currentCart.code === code &&
+					(removingFailedRestore ||
+						(identity
+							? gba.saveRomIdentity === identity
+							: gba.savedataSource === 'legacy'))
+				);
+				let confirmationMessage =
+					'永久删除 ' + gameLabel + ' 的本机电池存档？此操作无法撤销。';
+				if (removingCurrentGame) {
+					confirmationMessage +=
+						'当前游戏中的电池存档数据也会被清空。';
 				}
-				return removed;
+				return Promise.resolve(window.gbajs2Confirm(
+					confirmationMessage,
+					'删除存档'
+				)).then(function (confirmed) {
+					if (!confirmed) {
+						setBatterySaveStatus('已取消删除；本机电池存档未更改。');
+						return false;
+					}
+					let execution = removingCurrentGame ? stateSlotExecutionController() : null;
+					let resumeAfter = !!(execution && execution.isRunning());
+					let removed = false;
+					try {
+						if (resumeAfter) {
+							execution.pause();
+						}
+						if (identity) {
+							batterySaveStore.remove(code, identity);
+						} else {
+							batterySaveStore.remove(code);
+						}
+						if (removingCurrentGame && gba.mmu.save) {
+							// This is an explicit user deletion. Treat the now-empty slot as
+							// the new baseline so the next game save can recreate it safely.
+							gba.saveStorageBaseline = null;
+							gba.hasSaveStorageBaseline = true;
+							gba.savedataStoreConflict = false;
+							if (typeof gba.clearSavedataRestoreFailure === 'function') {
+								gba.clearSavedataRestoreFailure();
+							}
+							setSavedataStatus('');
+							let save = gba.mmu.save;
+							if (typeof save.replaceData === 'function') {
+								save.replaceData(new ArrayBuffer(save.buffer.byteLength));
+							}
+							new Uint8Array(save.buffer).fill(0xff);
+							if (typeof save.writePending === 'boolean') {
+								save.writePending = false;
+							}
+							if (gba.mmu.flushSave) {
+								gba.mmu.flushSave();
+							}
+							gba.seenSave = false;
+						}
+						setBatterySaveStatus(
+							removingCurrentGame
+								? gameLabel + '的电池存档已删除，当前游戏中的存档数据也已清空。'
+								: gameLabel + '的本机电池存档已删除。'
+						);
+						removed = true;
+					} catch (error) {
+						setBatterySaveStatus('无法删除存档：' + (error.message || error));
+					} finally {
+						if (resumeAfter) {
+							try {
+								execution.resume();
+							} catch (error) {
+								setBatterySaveStatus('存档已处理，但游戏未能继续运行，请手动点击“继续”。');
+							}
+						}
+						refreshBatterySaveList();
+					}
+					return removed;
+				});
 			}
 
 			function refreshBatterySaveList() {
@@ -1105,30 +1941,51 @@
 					return;
 				}
 				let e = document.getElementById('pause');
-				if (gba.paused) {
-					if (debug && debug.gbaCon) {
-						debug.gbaCon.run();
-					} else {
-						gba.runStable();
-					}
+				let execution = stateSlotExecutionController();
+				if (!execution.isRunning()) {
+					execution.resume();
 					e.textContent = '暂停';
 				} else {
-					if (debug && debug.gbaCon) {
-						debug.gbaCon.pause();
-					} else {
-						gba.pause();
-					}
+					execution.pause();
 					e.textContent = '继续';
 				}
 			}
 
 			function screenshot() {
-				let canvas = gba.indirectCanvas;
-				let data = canvas.toDataURL('image/png');
-				let image = new Image();
-        image.src = data;
-        let w = window.open("");
-        w.document.write(image.outerHTML);
+				let status = document.getElementById('screenshot-status');
+				try {
+					let canvas = gba && (
+						gba.indirectCanvas ||
+						document.getElementById('screen')
+					);
+					if (!canvas || typeof canvas.toDataURL !== 'function') {
+						throw new Error('Game screen is unavailable');
+					}
+					let anchor = document.createElement('a');
+					anchor.href = canvas.toDataURL('image/png');
+					anchor.download = 'gbajs2-screenshot.png';
+					if (anchor.style) {
+						anchor.style.display = 'none';
+					}
+					let parent = document.body || document.documentElement;
+					if (!parent || typeof anchor.click !== 'function') {
+						throw new Error('Browser downloads are unavailable');
+					}
+					parent.appendChild(anchor);
+					anchor.click();
+					parent.removeChild(anchor);
+					if (status) {
+						status.textContent = '已开始下载 PNG 截图。';
+						status.hidden = false;
+					}
+					return true;
+				} catch (error) {
+					if (status) {
+						status.textContent = '无法导出截图，请重试。';
+						status.hidden = false;
+					}
+					return false;
+				}
 			}
 
 			function lcdFade(context, target, callback) {
@@ -1167,6 +2024,12 @@
 				gba.audio.masterVolume = Math.pow(2, value) - 1;
 			}
 
+			function setSoundEnabled(enabled) {
+				if (gba && gba.audio && typeof gba.audio.setEnabled === 'function') {
+					gba.audio.setEnabled(enabled);
+				}
+			}
+
 			function setPixelated(pixelated) {
 				let screen = document.getElementById('screen');
 				let context = screen.getContext('2d');
@@ -1174,6 +2037,32 @@
 			}
 
 			function enableDebug() {
+				function clearDebuggerConnectTimer() {
+					if (debuggerConnectTimer !== null) {
+						window.clearTimeout(debuggerConnectTimer);
+						debuggerConnectTimer = null;
+					}
+				}
+
+				function watchDebuggerConnection(target) {
+					clearDebuggerConnectTimer();
+					debuggerConnectTimer = window.setTimeout(function () {
+						debuggerConnectTimer = null;
+						if (debug !== target) {
+							return;
+						}
+						if (target.closed) {
+							debug = null;
+							setDebuggerStatus('调试器窗口已关闭；需要时可再次打开。');
+							return;
+						}
+						// Drop the stale proxy so the next click can open a fresh
+						// debugger context instead of retrying an unresponsive window.
+						debug = null;
+						setDebuggerStatus('调试器连接超时；请再次点击“调试器”重试。');
+					}, 8000);
+				}
+
 				function setDebuggerStatus(message) {
 					let status = document.getElementById('debugger-status');
 					if (!status) {
@@ -1181,6 +2070,13 @@
 					}
 					status.textContent = message;
 					status.hidden = !message;
+				}
+
+				if (window.location.protocol === 'file:') {
+					setDebuggerStatus(
+						'直接打开本地 HTML 时，浏览器会限制调试器连接。请在项目目录运行 npm start，再用显示的网址打开模拟器。'
+					);
+					return false;
 				}
 
 				function debugTargetOrigin() {
@@ -1199,7 +2095,7 @@
 						console.log('Failed XSS');
 						return;
 					}
-					switch (message.data) {
+						switch (message.data) {
 						case 'connect':
 							if (message.source === debug) {
 								debug.postMessage(
@@ -1209,10 +2105,48 @@
 							}
 							break;
 						case 'connected':
+							clearDebuggerConnectTimer();
 							setDebuggerStatus('调试器已连接。');
+							break;
+						case 'execution-paused':
+						case 'execution-resumed':
+							if (message.source === debug) {
+								let pauseButton = document.getElementById('pause');
+								if (pauseButton) {
+									pauseButton.textContent =
+										message.data === 'execution-resumed' ? '暂停' : '继续';
+								}
+							}
+							break;
+						case 'state-restore-start':
+							if (debuggerStateRestoreBusy) {
+								debug.postMessage('state-restore-accepted', debugTargetOrigin());
+								break;
+							}
+							if (stateSlotBusy) {
+								debug.postMessage('state-restore-rejected', debugTargetOrigin());
+								break;
+							}
+							debuggerStateRestoreBusy = true;
+							window.gbajs2DebuggerStateRestoreInProgress = true;
+							setStateSlotBusy(false);
+							debug.postMessage('state-restore-accepted', debugTargetOrigin());
+							break;
+						case 'state-restore-end':
+							if (debuggerStateRestoreBusy) {
+								debuggerStateRestoreBusy = false;
+								window.gbajs2DebuggerStateRestoreInProgress = false;
+								setStateSlotBusy(false);
+							}
 							break;
 						case 'disconnect':
 							if (message.source === debug) {
+								clearDebuggerConnectTimer();
+								if (debuggerStateRestoreBusy) {
+									debuggerStateRestoreBusy = false;
+									window.gbajs2DebuggerStateRestoreInProgress = false;
+									setStateSlotBusy(false);
+								}
 								debug = null;
 								setDebuggerStatus('调试器已关闭；需要时可再次打开。');
 								let pauseButton = document.getElementById('pause');
@@ -1223,6 +2157,7 @@
 					}
 				};
 				window.onunload = function () {
+					clearDebuggerConnectTimer();
 					if (debug && debug.postMessage) {
 						debug.postMessage('disconnect', debugTargetOrigin());
 					}
@@ -1231,7 +2166,7 @@
 					debug = null;
 				}
 				if (!debug || !debug.postMessage) {
-					debug = window.open('debugger.html', 'debug');
+					debug = window.open('debugger.html', '_blank');
 					if (!debug) {
 						setDebuggerStatus('浏览器拦截了调试器窗口，请允许此页面打开弹窗后重试。');
 						return false;
@@ -1241,6 +2176,7 @@
 					debug.postMessage('connect', debugTargetOrigin());
 					setDebuggerStatus('正在连接调试器…');
 				}
+				watchDebuggerConnection(debug);
 				return true;
 			}
 
@@ -1363,6 +2299,7 @@
 
 			registerFullscreenChangeListeners();
 		</script>
+		<script src="resources/confirm-dialog.js"></script>
 		<script src="resources/state-slots-ui.js"></script>
 		<script src="resources/link-ui.js"></script>
 	</head>
@@ -1378,7 +2315,7 @@
 
 			<main class="app-layout">
 				<div class="play-column">
-					<section id="console" class="console" aria-label="游戏画面">
+					<section id="console" class="console console-idle" aria-label="游戏画面">
 						<canvas id="screen" width="480" height="320" aria-label="游戏画面"></canvas>
 						<button id="fullscreen-exit" class="fullscreen-exit" type="button" onclick="exitFullScreen()">退出全屏</button>
 						<p id="fullscreen-status" class="status-message fullscreen-status" role="status" aria-live="polite" hidden></p>
@@ -1390,30 +2327,55 @@
 								<h1>游戏</h1>
 							</div>
 						</div>
+						<details id="battlechip-controls" class="cartridge-peripheral-controls battlechip-controls">
+							<summary>芯片门外设</summary>
+							<p>适用于《洛克人 EXE》系列等支持芯片门的游戏。请在标题画面前选择外设；运行中更改后需重新开始。</p>
+							<label for="battlechip-flavor">模拟设备</label>
+							<select id="battlechip-flavor" onchange="setBattleChipGateFlavor(this.value)">
+								<option value="off">关闭</option>
+								<option value="battlechip">BattleChip Gate（EXE 4）</option>
+								<option value="progress">Progress Gate（EXE 5）</option>
+								<option value="beast">Beast Link Gate（EXE 6 日版）</option>
+								<option value="beast-us">Beast Link Gate（EXE 6 美版）</option>
+							</select>
+							<label for="battlechip-id">芯片 ID（十六进制）</label>
+							<div class="battlechip-id-control">
+								<input id="battlechip-id" type="text" inputmode="text" maxlength="6" value="0000" autocomplete="off" aria-describedby="battlechip-help" />
+								<button type="button" onclick="setBattleChipIdFromInput()">设置 ID</button>
+							</div>
+							<p id="battlechip-help">输入 1 到 4 位十六进制 ID；游戏下次读取芯片时会收到此值。设置保存在本机浏览器。</p>
+							<p id="battlechip-status" class="status-message" role="status" aria-live="polite">芯片门未启用。</p>
+						</details>
 						<p id="savedata-status" class="status-message" role="status" aria-live="polite" hidden></p>
 						<div id="preload">
 							<button class="primary-action" id="select" type="button" onclick="document.getElementById('loader').click()">选择游戏</button>
-							<input id="loader" type="file" accept=".gba" onchange="run(this.files[0]);" />
+							<input id="loader" type="file" accept=".gba,.zip,application/zip,application/x-zip-compressed" onchange="run(this.files[0]);" />
+							<p id="rom-load-status" class="status-message" role="status" aria-live="polite" hidden></p>
 							<div class="secondary-actions">
+								<button type="button" onclick="document.getElementById('rom-patch-loader').click()">选择补丁（可选）</button>
 								<button type="button" onclick="document.getElementById('biosloader').click()">加载 BIOS（可选）</button>
 								<button type="button" onclick="document.getElementById('saveloader').click()">导入存档</button>
 							</div>
+							<input id="rom-patch-loader" type="file" accept=".ips,.ups,.bps,application/octet-stream" onchange="selectRomPatch(this.files[0]);" />
+							<p id="rom-patch-status" class="status-message" role="status" aria-live="polite">先选补丁（可选），再选择游戏。</p>
 							<input id="biosloader" type="file" accept=".bin" onchange="loadBiosFromFile(this.files[0]);" />
-							<span id="bios-status" class="muted-status">使用内置 BIOS</span>
+			<span id="bios-status" class="muted-status">默认使用 emibios 0.2.2</span>
 							<input id="saveloader" type="file" accept=".sav,.srm,.bin" onchange="uploadSavedataPending(this.files[0]);" />
 						</div>
-					<div id="ingame" class="hidden">
+					<div id="ingame" class="hidden" hidden inert aria-hidden="true">
+						<p id="rom-patch-active-status" class="status-message" role="status" aria-live="polite" hidden></p>
 						<p id="frame-performance-status" class="status-message performance-status" role="status" aria-live="polite" aria-atomic="true">启动游戏后显示近 60 帧的实测速度。</p>
 						<div class="game-actions">
 							<button id="pause" class="primary-action" type="button" onclick="togglePause()">暂停</button>
 							<button id="reset-game" type="button" onclick="reset()">重新开始</button>
-							<button type="button" onclick="gba.downloadSavedata()">导出存档</button>
+							<button type="button" onclick="downloadCurrentSavedata()">导出存档</button>
 							<button id="import-current-savedata-button" type="button" onclick="document.getElementById('saveloader-ingame').click()">导入存档</button>
 							<input id="saveloader-ingame" type="file" accept=".sav,.srm,.bin,application/octet-stream" onchange="uploadSavedataCurrent(this.files[0]);" />
 							<button type="button" onclick="screenshot()">截图</button>
 							<button type="button" onclick="fullScreen()">全屏</button>
 							<button id="openDebug" type="button" onclick="enableDebug()">调试器</button>
 							</div>
+							<p id="screenshot-status" class="status-message" role="status" aria-live="polite" hidden></p>
 							<p id="debugger-status" class="status-message" role="status" aria-live="polite" hidden></p>
 							<div class="play-options">
 								<label id="pixelated" class="option-toggle">
@@ -1421,7 +2383,10 @@
 									<span>像素显示</span>
 								</label>
 								<div id="sound" class="sound-control">
-									<label><input type="checkbox" onchange="gba.audio.masterEnable = this.checked; if (gba.audio.context.state !== 'running') {gba.audio.context.resume();}" /><span>声音</span></label>
+									<label>
+										<input type="checkbox" onchange="setSoundEnabled(this.checked)" />
+										<span>声音</span>
+									</label>
 									<input aria-label="音量" type="range" min="0" max="1" value="1" step="any" onchange="setVolume(this.value)" oninput="setVolume(this.value)" />
 								</div>
 							</div>
@@ -1429,6 +2394,12 @@
 								<label for="boktai-light-level">模拟阳光 <output id="boktai-light-output">无光</output></label>
 								<input id="boktai-light-level" type="range" min="0" max="100" step="1" value="0" oninput="setBoktaiLightLevel(this.value, false)" onchange="setBoktaiLightLevel(this.value, true)" />
 								<p>调高后，游戏会检测到更多日照。设置按游戏保存在本机。</p>
+							</div>
+							<div id="ereader-controls" class="cartridge-peripheral-controls" hidden>
+								<strong>e-Reader 卡片</strong>
+								<button type="button" onclick="document.getElementById('ereader-card-file').click()">导入卡片文件</button>
+								<input id="ereader-card-file" type="file" accept=".bin,.raw,application/octet-stream" onchange="queueEReaderCardFile(this.files[0]);" />
+								<p id="ereader-card-status" class="status-message" role="status" aria-live="polite">支持 .bin 和 .raw 点码卡片文件。</p>
 							</div>
 							<details id="local-link-panel" class="local-link-panel">
 								<summary>本机多人连接</summary>
@@ -1452,7 +2423,7 @@
 							</details>
 							<details id="state-slot-panel" class="state-slot-panel">
 								<summary>状态存档 · 9 个槽位</summary>
-								<p class="state-slot-help">状态存档记录当前游戏进度；可保存在本机槽位，也可导出当前状态文件备份。</p>
+								<p class="state-slot-help">状态存档记录当前游戏进度；可保存在本机槽位，也可导出备份。覆盖已有槽位前会先确认。</p>
 								<div class="state-slot-controls">
 									<label for="state-slot-number">槽位</label>
 									<select id="state-slot-number" onchange="refreshStateSlotStatus()">
@@ -1473,6 +2444,12 @@
 							<details id="battery-save-panel" class="battery-save-panel">
 								<summary>本机电池存档</summary>
 								<p class="state-slot-help">这里管理浏览器保存的游戏存档；状态存档槽位与它们分开。</p>
+								<div class="battery-save-backup-tools">
+									<button type="button" onclick="downloadBatterySaveBackup()">导出全部存档备份</button>
+									<button type="button" onclick="document.getElementById('battery-save-backup-file').click()">恢复存档备份</button>
+									<input id="battery-save-backup-file" type="file" accept=".gbasaves.json,application/json" onchange="restoreBatterySaveBackup(this.files[0]); this.value = '';" />
+									<p class="status-message">恢复只补入缺少的 ROM 版本，不覆盖已有存档；请先退出当前游戏。</p>
+								</div>
 				<div class="iodine-save-import-tools">
 					<button type="button" onclick="downloadCurrentIodineSavePackage()">导出当前游戏为 IodineGBA 存档包</button>
 					<button type="button" onclick="document.getElementById('iodine-save-file').click()">导入 IodineGBA 存档包</button>
@@ -1493,37 +2470,60 @@
 
 					<section id="instructions" class="panel instructions-panel">
 						<h2>开始使用</h2>
-						<p>选择一个未压缩的 GBA 游戏文件（.gba）即可开始。</p>
+						<p>选择 .gba 游戏文件，或选择包含单个游戏的 ZIP 文件即可开始。</p>
 						<p>可选：导入 .sav 存档，或加载自己的 16 KiB BIOS。</p>
+						<p>载入游戏后，点击游戏工具栏中的“调试器”可打开图形、寄存器和内存查看工具。</p>
 					</section>
 				</div>
 
 				<aside class="settings-column">
 					<section id="gameinfo" class="panel mapping-panel">
-						<div class="panel-heading">
-							<div>
-								<h2>按键设置</h2>
+						<details id="input-settings-panel">
+							<summary><span class="mapping-summary-title">按键设置</span><span class="mapping-summary-hint">键盘与手柄</span></summary>
+							<div class="mapping-panel-content">
+								<div class="panel-heading mapping-panel-heading">
+									<p class="panel-description">点击按键后，再按下新的键盘或手柄按键；按 Escape 取消</p>
+									<button id="reset-mappings" type="button" onclick="restoreDefaultMappings()">恢复默认</button>
+								</div>
+								<p id="gamepad-connection-status" class="mapping-status gamepad-connection-status" role="status" aria-live="polite">连接手柄并按任意键唤醒，键盘也可使用。</p>
+								<div class="gamepad-profile-control">
+									<label for="gamepad-device-select">映射到手柄</label>
+									<select id="gamepad-device-select" onchange="selectGamepadProfile(this.value)" aria-describedby="gamepad-device-help" disabled>
+										<option value="">未检测到手柄</option>
+									</select>
+									<p id="gamepad-device-help">有型号标识时会单独保存映射；无标识时仅本次连接有效。同型号手柄共用映射。</p>
+								</div>
+								<div class="gamepad-profile-tools">
+									<button id="export-gamepad-profile" type="button" onclick="downloadSelectedGamepadProfile()" disabled>导出所选手柄配置</button>
+									<button id="import-gamepad-profile" type="button" onclick="document.getElementById('gamepad-profile-file').click()" disabled>导入手柄配置</button>
+					<button id="reset-gamepad-profile" type="button" onclick="resetSelectedGamepadProfile()" disabled>恢复所选手柄默认</button>
+									<input id="gamepad-profile-file" type="file" accept=".gbapad.json,application/json" onchange="restoreGamepadProfileFile(this.files[0]); this.value = '';" />
+									<p id="gamepad-profile-status" class="mapping-status" role="status" aria-live="polite">配置只包含按键映射与摇杆死区，不包含设备标识或键盘设置。</p>
+								</div>
+								<p id="gamepad-profile-help">导入会替换当前选中手柄的映射；建议用于同型号手柄。</p>
+								<table id="mapping">
+									<thead><tr><th>GBA</th><th>键盘</th><th>手柄</th></tr></thead>
+									<tbody>
+										<tr><th scope="row">上</th><td><button id="keyboard-binding-UP" class="mapping-button" type="button" onclick="beginKeyboardRemap('UP')">↑</button></td><td><button id="gamepad-binding-UP" class="mapping-button" type="button" onclick="beginGamepadRemap('UP')">十字键 ↑</button></td></tr>
+										<tr><th scope="row">下</th><td><button id="keyboard-binding-DOWN" class="mapping-button" type="button" onclick="beginKeyboardRemap('DOWN')">↓</button></td><td><button id="gamepad-binding-DOWN" class="mapping-button" type="button" onclick="beginGamepadRemap('DOWN')">十字键 ↓</button></td></tr>
+										<tr><th scope="row">左</th><td><button id="keyboard-binding-LEFT" class="mapping-button" type="button" onclick="beginKeyboardRemap('LEFT')">←</button></td><td><button id="gamepad-binding-LEFT" class="mapping-button" type="button" onclick="beginGamepadRemap('LEFT')">十字键 ←</button></td></tr>
+										<tr><th scope="row">右</th><td><button id="keyboard-binding-RIGHT" class="mapping-button" type="button" onclick="beginKeyboardRemap('RIGHT')">→</button></td><td><button id="gamepad-binding-RIGHT" class="mapping-button" type="button" onclick="beginGamepadRemap('RIGHT')">十字键 →</button></td></tr>
+										<tr><th scope="row">A</th><td><button id="keyboard-binding-A" class="mapping-button" type="button" onclick="beginKeyboardRemap('A')">Z</button></td><td><button id="gamepad-binding-A" class="mapping-button" type="button" onclick="beginGamepadRemap('A')">右侧键</button></td></tr>
+										<tr><th scope="row">B</th><td><button id="keyboard-binding-B" class="mapping-button" type="button" onclick="beginKeyboardRemap('B')">X</button></td><td><button id="gamepad-binding-B" class="mapping-button" type="button" onclick="beginGamepadRemap('B')">下方键</button></td></tr>
+										<tr><th scope="row">L</th><td><button id="keyboard-binding-L" class="mapping-button" type="button" onclick="beginKeyboardRemap('L')">A</button></td><td><button id="gamepad-binding-L" class="mapping-button" type="button" onclick="beginGamepadRemap('L')">左肩键</button></td></tr>
+										<tr><th scope="row">R</th><td><button id="keyboard-binding-R" class="mapping-button" type="button" onclick="beginKeyboardRemap('R')">S</button></td><td><button id="gamepad-binding-R" class="mapping-button" type="button" onclick="beginGamepadRemap('R')">右肩键</button></td></tr>
+										<tr><th scope="row">开始</th><td><button id="keyboard-binding-START" class="mapping-button" type="button" onclick="beginKeyboardRemap('START')">Enter</button></td><td><button id="gamepad-binding-START" class="mapping-button" type="button" onclick="beginGamepadRemap('START')">开始键</button></td></tr>
+										<tr><th scope="row">选择</th><td><button id="keyboard-binding-SELECT" class="mapping-button" type="button" onclick="beginKeyboardRemap('SELECT')">\</button></td><td><button id="gamepad-binding-SELECT" class="mapping-button" type="button" onclick="beginGamepadRemap('SELECT')">选择键</button></td></tr>
+									</tbody>
+								</table>
+								<div class="gamepad-deadzone-control">
+										<label for="gamepad-deadzone"><span id="gamepad-deadzone-label">默认摇杆死区</span> <output id="gamepad-deadzone-value">25%</output></label>
+										<input id="gamepad-deadzone" type="range" min="0.1" max="0.5" step="0.05" value="0.25" aria-describedby="gamepad-deadzone-help" oninput="setGamepadAxisThreshold(this.value)" />
+										<p id="gamepad-deadzone-help">死区内不会触发方向键；选择有标识的手柄时单独保存，否则修改默认值。</p>
+								</div>
+								<p id="mapping-status" class="mapping-status" role="status" aria-live="polite">修改会自动保存在当前浏览器。</p>
 							</div>
-							<button id="reset-mappings" type="button" onclick="restoreDefaultMappings()">恢复默认</button>
-						</div>
-						<p class="panel-description">点击按键后，再按下新的键盘或手柄按键</p>
-						<p id="gamepad-connection-status" class="mapping-status gamepad-connection-status" role="status" aria-live="polite">连接手柄并按任意键唤醒，键盘也可使用。</p>
-						<table id="mapping">
-							<thead><tr><th>GBA</th><th>键盘</th><th>手柄</th></tr></thead>
-							<tbody>
-								<tr><th scope="row">上</th><td><button id="keyboard-binding-UP" class="mapping-button" type="button" onclick="beginKeyboardRemap('UP')">↑</button></td><td><button id="gamepad-binding-UP" class="mapping-button" type="button" onclick="beginGamepadRemap('UP')">十字键 ↑</button></td></tr>
-								<tr><th scope="row">下</th><td><button id="keyboard-binding-DOWN" class="mapping-button" type="button" onclick="beginKeyboardRemap('DOWN')">↓</button></td><td><button id="gamepad-binding-DOWN" class="mapping-button" type="button" onclick="beginGamepadRemap('DOWN')">十字键 ↓</button></td></tr>
-								<tr><th scope="row">左</th><td><button id="keyboard-binding-LEFT" class="mapping-button" type="button" onclick="beginKeyboardRemap('LEFT')">←</button></td><td><button id="gamepad-binding-LEFT" class="mapping-button" type="button" onclick="beginGamepadRemap('LEFT')">十字键 ←</button></td></tr>
-								<tr><th scope="row">右</th><td><button id="keyboard-binding-RIGHT" class="mapping-button" type="button" onclick="beginKeyboardRemap('RIGHT')">→</button></td><td><button id="gamepad-binding-RIGHT" class="mapping-button" type="button" onclick="beginGamepadRemap('RIGHT')">十字键 →</button></td></tr>
-								<tr><th scope="row">A</th><td><button id="keyboard-binding-A" class="mapping-button" type="button" onclick="beginKeyboardRemap('A')">Z</button></td><td><button id="gamepad-binding-A" class="mapping-button" type="button" onclick="beginGamepadRemap('A')">右侧键</button></td></tr>
-								<tr><th scope="row">B</th><td><button id="keyboard-binding-B" class="mapping-button" type="button" onclick="beginKeyboardRemap('B')">X</button></td><td><button id="gamepad-binding-B" class="mapping-button" type="button" onclick="beginGamepadRemap('B')">下方键</button></td></tr>
-								<tr><th scope="row">L</th><td><button id="keyboard-binding-L" class="mapping-button" type="button" onclick="beginKeyboardRemap('L')">A</button></td><td><button id="gamepad-binding-L" class="mapping-button" type="button" onclick="beginGamepadRemap('L')">左肩键</button></td></tr>
-								<tr><th scope="row">R</th><td><button id="keyboard-binding-R" class="mapping-button" type="button" onclick="beginKeyboardRemap('R')">S</button></td><td><button id="gamepad-binding-R" class="mapping-button" type="button" onclick="beginGamepadRemap('R')">右肩键</button></td></tr>
-								<tr><th scope="row">开始</th><td><button id="keyboard-binding-START" class="mapping-button" type="button" onclick="beginKeyboardRemap('START')">Enter</button></td><td><button id="gamepad-binding-START" class="mapping-button" type="button" onclick="beginGamepadRemap('START')">开始键</button></td></tr>
-								<tr><th scope="row">选择</th><td><button id="keyboard-binding-SELECT" class="mapping-button" type="button" onclick="beginKeyboardRemap('SELECT')">\</button></td><td><button id="gamepad-binding-SELECT" class="mapping-button" type="button" onclick="beginGamepadRemap('SELECT')">选择键</button></td></tr>
-							</tbody>
-						</table>
-						<p id="mapping-status" class="mapping-status" role="status" aria-live="polite">修改会自动保存在当前浏览器。</p>
+						</details>
 					</section>
 				</aside>
 			</main>
@@ -1532,5 +2532,13 @@
 				© 2012–2013 <a href="http://endrift.com/">Endrift</a>
 			</footer>
 		</div>
+		<dialog id="confirm-dialog" class="confirm-dialog" aria-labelledby="confirm-dialog-title" aria-describedby="confirm-dialog-message">
+			<h2 id="confirm-dialog-title">确认此操作</h2>
+			<p id="confirm-dialog-message"></p>
+			<div class="confirm-dialog-actions">
+				<button id="confirm-dialog-cancel" type="button">取消</button>
+				<button id="confirm-dialog-confirm" class="confirm-dialog-primary" type="button">继续</button>
+			</div>
+		</dialog>
 	</body>
 </html>

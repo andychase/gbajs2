@@ -38,6 +38,58 @@ a:visited {
 	display: none !important;
 }
 
+.confirm-dialog {
+	width: min(440px, calc(100vw - 32px));
+	padding: 20px;
+	border: 1px solid rgba(224, 202, 255, 0.24);
+	border-radius: 14px;
+	background: #211c2a;
+	color: #f5f1fb;
+	box-shadow: 0 24px 72px rgba(0, 0, 0, 0.55);
+}
+
+.confirm-dialog::backdrop {
+	background: rgba(6, 4, 10, 0.72);
+	backdrop-filter: blur(2px);
+}
+
+.confirm-dialog h2 {
+	margin: 0;
+	font-size: 18px;
+}
+
+.confirm-dialog p {
+	margin: 12px 0 20px;
+	color: #d5ccdf;
+	line-height: 1.5;
+	white-space: pre-line;
+}
+
+.confirm-dialog-actions {
+	display: flex;
+	justify-content: flex-end;
+	gap: 8px;
+}
+
+.confirm-dialog-actions button {
+	min-height: 38px;
+	padding: 7px 13px;
+	border: 1px solid rgba(224, 202, 255, 0.22);
+	border-radius: 8px;
+	background: #302a3a;
+	cursor: pointer;
+}
+
+.confirm-dialog-actions .confirm-dialog-primary {
+	border-color: #926bc3;
+	background: #6f4a99;
+}
+
+.confirm-dialog-actions button:focus-visible {
+	outline: 2px solid #d6b8ff;
+	outline-offset: 2px;
+}
+
 .hidden {
 	opacity: 0 !important;
 	pointer-events: none;
@@ -96,6 +148,10 @@ a:visited {
 	aspect-ratio: 13 / 11;
 	margin: 0 auto;
 	background: url('bg.png') center / 100% 100% no-repeat;
+}
+
+.console.console-idle {
+	width: min(100%, 520px);
 }
 
 #screen,
@@ -354,6 +410,35 @@ a:visited {
 	line-height: 1.4;
 }
 
+.battlechip-controls summary {
+	cursor: pointer;
+	color: #e9dcf7;
+}
+
+.battlechip-controls > select {
+	width: 100%;
+	margin: 8px 0 10px;
+}
+
+.battlechip-id-control {
+	display: grid;
+	grid-template-columns: minmax(0, 1fr) auto;
+	gap: 8px;
+	margin: 8px 0 2px;
+}
+
+.battlechip-id-control input {
+	min-width: 0;
+	width: 100%;
+}
+
+#ereader-controls strong {
+	display: block;
+	margin-bottom: 7px;
+	color: #e9dcf7;
+	font-size: 13px;
+}
+
 .state-slot-panel {
 	padding: 12px;
 	border: 1px solid rgba(224, 202, 255, 0.16);
@@ -486,6 +571,42 @@ a:visited {
 	background: rgba(13, 11, 18, 0.35);
 }
 
+.battery-save-backup-tools {
+	display: grid;
+	grid-template-columns: repeat(2, minmax(0, 1fr));
+	gap: 8px;
+	margin: 10px 0;
+}
+
+.battery-save-backup-tools input[type='file'] {
+	display: none;
+}
+
+.battery-save-backup-tools .status-message {
+	grid-column: 1 / -1;
+	margin: 0;
+}
+
+.gamepad-profile-tools {
+	display: grid;
+	grid-template-columns: repeat(2, minmax(0, 1fr));
+	gap: 8px;
+	margin: 10px 0;
+}
+
+.gamepad-profile-tools input[type='file'] {
+	display: none;
+}
+
+.gamepad-profile-tools .mapping-status {
+	grid-column: 1 / -1;
+	margin: 0;
+}
+
+.gamepad-profile-tools #reset-gamepad-profile {
+	grid-column: 1 / -1;
+}
+
 .iodine-save-import-tools .status-message {
 	margin: 0;
 }
@@ -615,6 +736,76 @@ input[type='file'] {
 	font-size: 12px;
 }
 
+.gamepad-deadzone-control {
+	margin-top: 12px;
+	padding: 10px 12px;
+	border: 1px solid rgba(224, 202, 255, 0.16);
+	border-radius: 9px;
+	background: rgba(24, 20, 33, 0.72);
+}
+
+.gamepad-profile-control {
+	display: grid;
+	grid-template-columns: auto minmax(0, 1fr);
+	gap: 6px 10px;
+	align-items: center;
+	margin: 10px 0;
+	padding: 10px 12px;
+	border: 1px solid rgba(224, 202, 255, 0.16);
+	border-radius: 9px;
+	background: rgba(24, 20, 33, 0.72);
+}
+
+.gamepad-profile-control label {
+	color: #e9dcf7;
+	font-size: 13px;
+	font-weight: 700;
+}
+
+.gamepad-profile-control select {
+	min-width: 0;
+	min-height: 34px;
+	padding: 5px 8px;
+	border: 1px solid rgba(224, 202, 255, 0.22);
+	border-radius: 6px;
+	background: #211b2b;
+	color: #f1e8fa;
+}
+
+.gamepad-profile-control select:disabled {
+	opacity: 0.65;
+}
+
+.gamepad-profile-control p {
+	grid-column: 1 / -1;
+	margin: 0;
+	color: #b8afc5;
+	font-size: 11px;
+	line-height: 1.4;
+}
+
+.gamepad-deadzone-control label {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 12px;
+	color: #e9dcf7;
+	font-size: 13px;
+	font-weight: 700;
+}
+
+.gamepad-deadzone-control input[type='range'] {
+	width: 100%;
+	margin: 9px 0 0;
+}
+
+.gamepad-deadzone-control p {
+	margin: 4px 0 0;
+	color: #b8afc5;
+	font-size: 11px;
+	line-height: 1.4;
+}
+
 .muted-status {
 	line-height: 1.4;
 }
@@ -669,6 +860,56 @@ input[type='file'] {
 
 .panel-description {
 	margin: 10px 0 0;
+}
+
+#input-settings-panel > summary {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 12px;
+	min-height: 32px;
+	color: #f5f1fb;
+	cursor: pointer;
+	list-style: none;
+}
+
+#input-settings-panel > summary::-webkit-details-marker {
+	display: none;
+}
+
+.mapping-summary-title {
+	font-size: 18px;
+	font-weight: 600;
+}
+
+.mapping-summary-hint {
+	color: #b8afc5;
+	font-size: 12px;
+}
+
+#input-settings-panel > summary::after {
+	content: "+";
+	margin-left: 2px;
+	color: #d6b8ff;
+	font-size: 18px;
+}
+
+#input-settings-panel[open] > summary::after {
+	content: "−";
+}
+
+#input-settings-panel > summary:focus-visible {
+	border-radius: 5px;
+	outline: 2px solid #d6b8ff;
+	outline-offset: 3px;
+}
+
+.mapping-panel-content {
+	margin-top: 12px;
+}
+
+.mapping-panel-heading .panel-description {
+	margin: 0;
 }
 
 #mapping {
@@ -746,6 +987,16 @@ input[type='file'] {
 	min-height: 32px;
 	padding: 6px 9px;
 	font-size: 11px;
+}
+
+@media (max-width: 480px) {
+	.mapping-summary-title {
+		font-size: 16px;
+	}
+
+	.mapping-panel-heading {
+		align-items: flex-start;
+	}
 }
 
 .mapping-status {

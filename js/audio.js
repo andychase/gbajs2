@@ -5,9 +5,18 @@ var gameBoyAdvanceAudioScriptURL =
 
 class GameBoyAdvanceAudio {
 	constructor() {
-		window.AudioContext = window.AudioContext || window.webkitAudioContext;
-		if (window.AudioContext) {
-			this.context = new AudioContext();
+		this.context = null;
+		try {
+			window.AudioContext = window.AudioContext || window.webkitAudioContext;
+			if (window.AudioContext) {
+				this.context = new window.AudioContext();
+			}
+		} catch (error) {
+			// Audio is optional. A browser may expose Web Audio but fail to create
+			// a context because of device, policy, or resource limits.
+			this.context = null;
+		}
+		if (this.context) {
 			this.bufferSize = 0;
 			this.bufferSize = 4096;
 			// SOUNDBIAS can raise the emulated PWM rate to 262.144 kHz. Size
@@ -48,6 +57,8 @@ class GameBoyAdvanceAudio {
 		this.SOUND_MAX = 0x400;
 		this.FIFO_MAX = 0x200;
 		this.PSG_MAX = 0x080;
+		this.dmaA = 1;
+		this.dmaB = 2;
 
 		if (this.context) {
 			this.initializeAudioOutput();
@@ -87,8 +98,8 @@ class GameBoyAdvanceAudio {
 		this.enabledLeft = 0;
 		this.enabledRight = 0;
 
-		this.dmaA = -1;
-		this.dmaB = -1;
+		this.dmaA = 1;
+		this.dmaB = 2;
 		this.soundTimerA = 0;
 		this.soundTimerB = 0;
 
@@ -193,6 +204,26 @@ class GameBoyAdvanceAudio {
 			this.outputPointer = this.samplePointer;
 		}
 	}
+	setEnabled(enabled) {
+		this.masterEnable = enabled;
+		if (
+			!this.context ||
+			this.context.state === "running" ||
+			typeof this.context.resume !== "function"
+		) {
+			return;
+		}
+		try {
+			var resume = this.context.resume();
+			if (resume && typeof resume.catch === "function") {
+				resume.catch(function () {
+					// Audio playback can remain blocked by the browser's user-gesture policy.
+				});
+			}
+		} catch (error) {
+			// Audio startup failures must not interrupt emulation or input.
+		}
+	}
 	initializeAudioOutput() {
 		if (
 			this.context.audioWorklet &&
@@ -283,7 +314,17 @@ class GameBoyAdvanceAudio {
 			return;
 		}
 		var self = this;
-		this.jsAudio = createProcessor.call(this.context, this.bufferSize, 0, 2);
+		try {
+			this.jsAudio = createProcessor.call(this.context, this.bufferSize, 0, 2);
+		} catch (error) {
+			// Audio output is optional; unavailable legacy nodes must not reject
+			// the asynchronous Worklet fallback or stop emulation startup.
+			this.jsAudio = null;
+			return;
+		}
+		if (!this.jsAudio) {
+			return;
+		}
 		this.jsAudio.onaudioprocess = function (event) {
 			self.audioProcess(event);
 		};
@@ -303,7 +344,10 @@ class GameBoyAdvanceAudio {
 			this.audioNode.connect(this.context.destination);
 			this.audioConnected = true;
 		} catch (error) {
-			// A failed graph connection should not break emulation.
+			// A failed Worklet graph must fall back instead of leaving sound silent.
+			if (this.workletNode && this.audioNode === this.workletNode) {
+				this.fallbackFromAudioWorklet();
+			}
 		}
 	}
 	disconnectAudioOutput() {
@@ -400,7 +444,9 @@ class GameBoyAdvanceAudio {
 			fifoAWriteBuffer: (this.fifoAWriteBuffer || []).slice(),
 			fifoBWriteBuffer: (this.fifoBWriteBuffer || []).slice(),
 			fifoAWriteIndex: this.fifoAWriteIndex || 0,
-			fifoBWriteIndex: this.fifoBWriteIndex || 0
+			fifoBWriteIndex: this.fifoBWriteIndex || 0,
+			dmaA: this.dmaA,
+			dmaB: this.dmaB
 		};
 	}
 	defrost(frost, soundBias) {
@@ -421,6 +467,8 @@ class GameBoyAdvanceAudio {
 		}
 		this.fifoAWriteIndex = (frost.fifoAWriteIndex || 0) & 7;
 		this.fifoBWriteIndex = (frost.fifoBWriteIndex || 0) & 7;
+		this.dmaA = Number.isInteger(frost.dmaA) ? frost.dmaA : 1;
+		this.dmaB = Number.isInteger(frost.dmaB) ? frost.dmaB : 2;
 		if (soundBias === undefined) {
 			soundBias = frost.soundBias;
 		}
@@ -575,7 +623,23 @@ class GameBoyAdvanceAudio {
 		return channel.lfsr & 1;
 	}
 	writeEnable(value) {
-		this.enabled = !!value;
+		var enabled = !!value;
+		if (this.enabled && enabled) {
+			// mGBA samples the current audio state before applying SOUNDCNT_X.
+			// Rewriting the enabled bit must not restart the sample clock.
+			this.updateTimers();
+			this.core.irq.pollNextEvent();
+			if (this.context) {
+				this.connectAudioOutput();
+			}
+			return;
+		}
+		if (this.enabled) {
+			// Finish samples and channel events under the old state before turning
+			// the sound circuit off.
+			this.updateTimers();
+		}
+		this.enabled = enabled;
 		this.nextEvent = this.cpu.cycles;
 		this.nextSample = this.nextEvent;
 		this.updateTimers();
@@ -738,10 +802,10 @@ class GameBoyAdvanceAudio {
 		this.enableChannelA = value & 0x0300;
 		this.soundTimerA = value & 0x0400;
 		if (value & 0x0800) {
+			// Reset the queued FIFO words and their write cursor. The active
+			// playback word and its current DAC sample finish normally.
 			this.fifoA = [];
 			this.fifoAWriteIndex = 0;
-			this.fifoAInternal = [];
-			this.fifoASample = 0;
 		}
 		this.enableRightChannelB = value & 0x1000;
 		this.enableLeftChannelB = value & 0x2000;
@@ -750,8 +814,6 @@ class GameBoyAdvanceAudio {
 		if (value & 0x8000) {
 			this.fifoB = [];
 			this.fifoBWriteIndex = 0;
-			this.fifoBInternal = [];
-			this.fifoBSample = 0;
 		}
 	}
 	resetSquareChannel(channel) {
@@ -1018,6 +1080,18 @@ class GameBoyAdvanceAudio {
 	appendToFifoB(value, byteOffset, byteWidth) {
 		this.appendToFifo("B", value, byteOffset, byteWidth);
 	}
+	applySoundBias(sample) {
+		// The GBA adds SOUNDBIAS to the signed mixer output, then clips it to
+		// the 10-bit PWM input range before converting it to audio output.
+		var bias = this.soundBias === undefined ? 0x200 : this.soundBias & 0x3fe;
+		sample += bias;
+		if (sample >= 0x400) {
+			sample = 0x3ff;
+		} else if (sample < 0) {
+			sample = 0;
+		}
+		return sample - bias;
+	}
 	appendToFifo(channel, value, byteOffset, byteWidth) {
 		var suffix = channel == "A" ? "A" : "B";
 		var fifo = this["fifo" + suffix];
@@ -1061,16 +1135,15 @@ class GameBoyAdvanceAudio {
 			fifo.push(signedSample / 0x80000000);
 		}
 	}
-	fifoDma(number, fifoRegister) {
-		if (number < 0) {
+	fifoDma(number) {
+		if (number !== 1 && number !== 2) {
 			return null;
 		}
 		var dma = this.core.irq.dma[number];
 		if (
 			!dma ||
 			!dma.enable ||
-			dma.timing != this.cpu.mmu.DMA_TIMING_CUSTOM ||
-			dma.dest != (this.cpu.mmu.BASE_IO | fifoRegister)
+			dma.timing != this.cpu.mmu.DMA_TIMING_CUSTOM
 		) {
 			return null;
 		}
@@ -1086,12 +1159,10 @@ class GameBoyAdvanceAudio {
 		// into that internal buffer. Four of the seven usable FIFO slots must be
 		// empty, so three queued words (12 samples) is the low-water mark.
 		if (fifo.length <= 12 && this.dmaA >= 0) {
-			var dma = this.fifoDma(this.dmaA, this.cpu.irq.io.FIFO_A_LO);
+			var dma = this.fifoDma(this.dmaA);
 			if (dma) {
 				dma.nextCount = 4;
 				this.core.mmu.serviceDma(this.dmaA, dma);
-			} else {
-				this.dmaA = -1;
 			}
 		}
 		if (!internal.length && fifo.length) {
@@ -1107,12 +1178,10 @@ class GameBoyAdvanceAudio {
 		var fifo = this.fifoB || (this.fifoB = []);
 		var internal = this.fifoBInternal || (this.fifoBInternal = []);
 		if (fifo.length <= 12 && this.dmaB >= 0) {
-			var dma = this.fifoDma(this.dmaB, this.cpu.irq.io.FIFO_B_LO);
+			var dma = this.fifoDma(this.dmaB);
 			if (dma) {
 				dma.nextCount = 4;
 				this.core.mmu.serviceDma(this.dmaB, dma);
-			} else {
-				this.dmaB = -1;
 			}
 		}
 		if (!internal.length && fifo.length) {
@@ -1125,31 +1194,36 @@ class GameBoyAdvanceAudio {
 		}
 	}
 	scheduleFIFODma(number, info) {
-		// A DMA channel can feed only the FIFO selected by its current
-		// destination. Drop any previous association before reusing the channel.
-		if (this.dmaA == number) {
-			this.dmaA = -1;
+		if (number !== 1 && number !== 2) {
+			return;
 		}
-		if (this.dmaB == number) {
-			this.dmaB = -1;
-		}
+		// FIFO request DMAs always move four 32-bit units and keep the
+		// programmed destination. That destination can be used for DMA-based
+		// timing/interrupts even when it is not a sound FIFO register.
+		info.dstControl = this.cpu.mmu.DMA_FIXED;
+		info.width = 4;
+
+		// DMA1/2 are the default request sources for channels A/B. A FIFO
+		// destination explicitly moves a channel to that FIFO; an unrelated
+		// destination leaves its existing request source in place.
 		switch (info.dest) {
 			case this.cpu.mmu.BASE_IO | this.cpu.irq.io.FIFO_A_LO:
-				info.dstControl = 2;
-				// FIFO requests always transfer four 32-bit words, regardless of
-				// the transfer width programmed in DMA CNT_HI.
-				info.width = 4;
+				if (this.dmaB === number) {
+					this.dmaB = -1;
+				}
+				if (this.dmaA !== number) {
+					this.dmaA = -1;
+				}
 				this.dmaA = number;
 				break;
 			case this.cpu.mmu.BASE_IO | this.cpu.irq.io.FIFO_B_LO:
-				info.dstControl = 2;
-				info.width = 4;
+				if (this.dmaA === number) {
+					this.dmaA = -1;
+				}
+				if (this.dmaB !== number) {
+					this.dmaB = -1;
+				}
 				this.dmaB = number;
-				break;
-			default:
-				this.core.WARN(
-					"Tried to schedule FIFO DMA for non-FIFO destination"
-				);
 				break;
 		}
 	}
@@ -1241,6 +1315,8 @@ class GameBoyAdvanceAudio {
 		}
 
 		var samplePointer = this.samplePointer;
+		sampleLeft = this.applySoundBias(sampleLeft);
+		sampleRight = this.applySoundBias(sampleRight);
 		sampleLeft *= this.masterVolume / this.SOUND_MAX;
 		sampleLeft = Math.max(Math.min(sampleLeft, 1), -1);
 		sampleRight *= this.masterVolume / this.SOUND_MAX;

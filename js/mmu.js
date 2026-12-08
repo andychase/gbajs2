@@ -9,6 +9,52 @@ var GBA_GPIO_PRODUCT_CODES = [
 	"U3IJ", "U3IE", "U3IP", "U32J", "U32E", "U32P", "U33J",
 	"RZWJ", "RZWE", "RZWP", "V49J", "V49E", "V49P", "2GBP"
 ];
+var GBA_EREADER_PRODUCT_CODES = ["PEAJ", "PSAJ", "PSAE"];
+var GBA_SAVE_TYPE_OVERRIDE_GROUPS = [
+	[
+		"FLASH512_V",
+		[
+			"AWRE", "AWRP", "AW2E", "AW2P", "AFXE", "AGFE",
+			"BLJJ", "BLJK", "BLVJ", "BR4J"
+		]
+	],
+	[
+		"FLASH1M_V",
+		[
+			"BFTJ", "BGWJ", "BPEJ", "BPEE", "BPEP", "BPEI", "BPES",
+			"BPED", "BPEF", "AXVJ", "AXVE", "AXVP", "AXVI", "AXVS",
+			"AXVD", "AXVF", "AXPJ", "AXPE", "AXPP", "AXPI", "AXPS",
+			"AXPD", "AXPF", "B24E", "B24P", "BPRJ", "BPRE", "BPRP",
+			"BPRI", "BPRS", "BPRD", "BPRF", "BPGJ", "BPGE", "BPGP",
+			"BPGI", "BPGS", "BPGD", "BPGF", "BKAJ", "AX4J", "AX4E",
+			"AX4P", "PEAJ", "PSAJ", "PSAE"
+		]
+	],
+	[
+		"EEPROM_V",
+		[
+			"U3IJ", "U3IE", "U3IP", "U32J", "U32E", "U32P", "U33J",
+			"AC8J", "AC8E", "AC8P", "BDKJ", "ALGP", "ALFJ", "ALFE",
+			"ALFP", "BDBE", "BDBP", "KHPJ", "BSME", "AR8E", "AROP",
+			"AA2J", "AA2E", "A3AJ", "A3AE", "A3AP", "ALUE", "ALUP",
+			"BUHJ", "KYGJ", "KYGE", "KYGP", "TCHK"
+		]
+	],
+	["SRAM_V", ["V49J", "V49E", "V49P", "2GBP", "AREE", "AZCE", "RZWJ", "RZWE", "RZWP"]],
+	["NONE", ["AI2E", "AI2P", "ASLE", "ASLF", "A2YE"]]
+];
+var GBA_SAVE_TYPE_OVERRIDES = Object.create(null);
+for (var saveTypeOverrideIndex = 0;
+	saveTypeOverrideIndex < GBA_SAVE_TYPE_OVERRIDE_GROUPS.length;
+	++saveTypeOverrideIndex) {
+	var saveTypeOverrideGroup = GBA_SAVE_TYPE_OVERRIDE_GROUPS[saveTypeOverrideIndex];
+	for (var saveTypeCodeIndex = 0;
+		saveTypeCodeIndex < saveTypeOverrideGroup[1].length;
+		++saveTypeCodeIndex) {
+		GBA_SAVE_TYPE_OVERRIDES[saveTypeOverrideGroup[1][saveTypeCodeIndex]] =
+			saveTypeOverrideGroup[0];
+	}
+}
 
 function romContainsMarker(romBytes, marker, start) {
 	var firstByte = marker.charCodeAt(0);
@@ -410,41 +456,37 @@ class BadMemory {
 		this.mmu = mmu;
 	}
 	load8(offset) {
+		// While an instruction executes, PC addresses the second prefetched
+		// instruction; the open bus exposes that prefetched word.
 		return this.mmu.load8(
-			this.cpu.gprs[this.cpu.PC] -
-				this.cpu.instructionWidth +
+			this.cpu.gprs[this.cpu.PC] +
 				(offset & 0x3)
 		);
 	}
 	load16(offset) {
 		return this.mmu.load16(
-			this.cpu.gprs[this.cpu.PC] -
-				this.cpu.instructionWidth +
+			this.cpu.gprs[this.cpu.PC] +
 				(offset & 0x2)
 		);
 	}
 	loadU8(offset) {
 		return this.mmu.loadU8(
-			this.cpu.gprs[this.cpu.PC] -
-				this.cpu.instructionWidth +
+			this.cpu.gprs[this.cpu.PC] +
 				(offset & 0x3)
 		);
 	}
 	loadU16(offset) {
 		return this.mmu.loadU16(
-			this.cpu.gprs[this.cpu.PC] -
-				this.cpu.instructionWidth +
+			this.cpu.gprs[this.cpu.PC] +
 				(offset & 0x2)
 		);
 	}
 	load32(offset) {
 		if (this.cpu.execMode == this.cpu.MODE_ARM) {
-			return this.mmu.load32(
-				this.cpu.gprs[this.cpu.PC] - this.cpu.instructionWidth
-			);
+			return this.mmu.load32(this.cpu.gprs[this.cpu.PC]);
 		} else {
 			var halfword = this.mmu.loadU16(
-				this.cpu.gprs[this.cpu.PC] - this.cpu.instructionWidth
+				this.cpu.gprs[this.cpu.PC]
 			);
 			return halfword | (halfword << 16);
 		}
@@ -501,6 +543,8 @@ class GameBoyAdvanceMMU {
 		this.OFFSET_MASK = 0x00ffffff;
 
 		this.SIZE_BIOS = 0x00004000;
+		// Built-in HLE BIOS appends a BX LR entry used by SWI 0x2A's jump list.
+		this.HLE_BIOS_NOP_CALL = 0x000000dc;
 		this.SIZE_WORKING_RAM = 0x00040000;
 		this.SIZE_WORKING_IRAM = 0x00008000;
 		this.SIZE_IO = 0x00000400;
@@ -510,6 +554,7 @@ class GameBoyAdvanceMMU {
 		this.SIZE_CART0 = 0x02000000;
 		this.SIZE_CART1 = 0x02000000;
 		this.SIZE_CART2 = 0x02000000;
+		this.MAX_ROM_SIZE = this.SIZE_CART0;
 		this.SIZE_CART_SRAM = 0x00008000;
 		this.SIZE_CART_FLASH512 = 0x00010000;
 		this.SIZE_CART_FLASH1M = 0x00020000;
@@ -573,10 +618,17 @@ class GameBoyAdvanceMMU {
 		this.memory[region] = object;
 	}
 	clear() {
+		var oldCartridge = this.cart;
 		var oldCart =
 			this.memory && this.memory[this.REGION_CART0];
 		if (oldCart && oldCart.gpio && typeof oldCart.gpio.dispose === "function") {
 			oldCart.gpio.dispose();
+		}
+		if (
+			oldCartridge && oldCartridge.ereader &&
+			typeof oldCartridge.ereader.dispose === "function"
+		) {
+			oldCartridge.ereader.dispose();
 		}
 		this.badMemory = new BadMemory(this, this.cpu);
 		this.noSavedata = new NoSavedata();
@@ -678,7 +730,8 @@ class GameBoyAdvanceMMU {
 				readBitsRemaining: this.save.readBitsRemaining,
 				readAddress: this.save.readAddress,
 				command: this.save.command,
-				commandBitsRemaining: this.save.commandBitsRemaining
+				commandBitsRemaining: this.save.commandBitsRemaining,
+				busyRemaining: this.save.getEEPROMBusyRemaining()
 			};
 		}
 		var cartView = this.memory[this.REGION_CART0];
@@ -696,6 +749,13 @@ class GameBoyAdvanceMMU {
 			typeof this.cart.tiltSensor.freeze === "function"
 		) {
 			frost.tiltSensor = this.cart.tiltSensor.freeze();
+		}
+		if (
+			this.cart &&
+			this.cart.ereader &&
+			typeof this.cart.ereader.freeze === "function"
+		) {
+			frost.ereader = this.cart.ereader.freeze(forRestore);
 		}
 		if (this.bios) {
 			frost.biosLastFetchedOpcode = this.bios.lastFetchedOpcode;
@@ -750,10 +810,31 @@ class GameBoyAdvanceMMU {
 				: this.save instanceof FlashSavedata
 					? "flash"
 					: this.save instanceof EEPROMSavedata
-						? "eeprom"
-						: null,
-			savedataBuffer: null
+					? "eeprom"
+					: null,
+			savedataBuffer: null,
+			hasEReaderSnapshot: Object.prototype.hasOwnProperty.call(
+				frost,
+				"ereader"
+			),
+			eReaderSnapshot: frost.ereader || null,
+			eReaderState: null,
+			expectedEReader: this.cart && this.cart.ereader
 		};
+		if (state.hasEReaderSnapshot) {
+			if (
+				!state.expectedEReader ||
+				!state.eReaderSnapshot ||
+				typeof state.expectedEReader.validateState !== "function"
+			) {
+				throw new TypeError(
+					"Save-state e-Reader data does not match the loaded cartridge"
+				);
+			}
+			state.eReaderState = state.expectedEReader.validateState(
+				state.eReaderSnapshot
+			);
+		}
 		if (state.hasSavedataSnapshot) {
 			if (
 				!state.expectedSaveType ||
@@ -864,6 +945,13 @@ class GameBoyAdvanceMMU {
 				)
 					? saveSnapshot.commandBitsRemaining
 					: 0;
+				var eepromBusyRemaining = validSavedataStateValue(
+					saveSnapshot.busyRemaining,
+					eeprom.SETTLE_CYCLES
+				)
+					? saveSnapshot.busyRemaining
+					: 0;
+				eeprom.restoreEEPROMBusy(eepromBusyRemaining);
 			}
 			this.save.writePending = true;
 		}
@@ -883,6 +971,9 @@ class GameBoyAdvanceMMU {
 			typeof this.cart.tiltSensor.defrost === "function"
 		) {
 			this.cart.tiltSensor.defrost(frost.tiltSensor);
+		}
+		if (this.cart && this.cart.ereader) {
+			this.cart.ereader.defrost(validatedState.eReaderState);
 		}
 		if (this.save instanceof FlashSavedata) {
 			// Restore only the remaining Flash busy window. Older snapshots have no
@@ -953,10 +1044,122 @@ class GameBoyAdvanceMMU {
 			this.cpu.pageRegion = -1;
 		}
 	}
+	isValidRom(rom) {
+		if (
+			!rom ||
+			typeof rom.byteLength != "number" ||
+			rom.byteLength < 0xc0 ||
+			rom.byteLength > this.MAX_ROM_SIZE
+		) {
+			return false;
+		}
+		try {
+			return new DataView(rom).getUint8(0xb2) == 0x96;
+		} catch (error) {
+			// Detached buffers and unsupported input types are invalid ROM data.
+			return false;
+		}
+	}
+	allocateCartridgeSaveData(cart, saveType) {
+		var save = null;
+		switch (saveType) {
+			case "FLASH_V":
+				save = new FlashSavedata(this.SIZE_CART_FLASH512, true, this);
+				break;
+			case "FLASH512_V":
+				save = new FlashSavedata(this.SIZE_CART_FLASH512, false, this);
+				break;
+			case "FLASH1M_V":
+				save = new FlashSavedata(this.SIZE_CART_FLASH1M, false, this);
+				break;
+			case "SRAM_V":
+			case "SRAM_F_V":
+				save = new SRAMSavedata(this.SIZE_CART_SRAM);
+				break;
+			case "SRAM512_V":
+				save = new SRAMSavedata(0x200);
+				break;
+			case "EEPROM_V":
+				save = new EEPROMSavedata(this.SIZE_CART_EEPROM, this);
+				break;
+			default:
+				return false;
+		}
+
+		this.save = save;
+		cart.saveType = saveType;
+		if (save instanceof EEPROMSavedata) {
+			this.memory[this.REGION_CART2 + 1] = save;
+		} else {
+			this.memory[this.REGION_CART_SRAM] = save;
+			this.memory[this.REGION_CART_SRAM_MIRROR] = save;
+		}
+		return true;
+	}
+	detectCartridgeSaveType(saveType) {
+		var cart = this.cart;
+		if (!cart || !cart.autoDetectSaveType || this.save) {
+			return false;
+		}
+		if (!this.allocateCartridgeSaveData(cart, saveType)) {
+			return false;
+		}
+		cart.autoDetectSaveType = false;
+		if (
+			this.core &&
+			typeof this.core.onCartridgeSavedataDetected === "function"
+		) {
+			try {
+				this.core.onCartridgeSavedataDetected(saveType);
+			} catch (error) {
+				// A frontend notification must not interrupt a cartridge bus access.
+			}
+		}
+		return true;
+	}
+	detectCartridgeSaveTypeFromSize(byteLength) {
+		var cart = this.cart;
+		if (!cart || !cart.autoDetectSaveType || !Number.isInteger(byteLength)) {
+			return false;
+		}
+		var candidates = [
+			[0x200, "EEPROM_V"],
+			[0x2000, "EEPROM_V"],
+			[0x8000, "SRAM_V"],
+			[0x10000, "FLASH512_V"],
+			[0x20000, "FLASH1M_V"]
+		];
+		for (var i = 0; i < candidates.length; ++i) {
+			var expectedSize = candidates[i][0];
+			if (
+				byteLength === expectedSize ||
+				(cart.hasGPIO && byteLength === expectedSize + 16)
+			) {
+				return this.detectCartridgeSaveType(candidates[i][1]);
+			}
+		}
+		return false;
+	}
+	detectCartridgeSRAMAccess(region, offset, isWrite) {
+		if (
+			!this.cart ||
+			!this.cart.autoDetectSaveType ||
+			(region !== this.REGION_CART_SRAM &&
+				region !== this.REGION_CART_SRAM_MIRROR)
+		) {
+			return false;
+		}
+		var saveType =
+			isWrite &&
+			region === this.REGION_CART_SRAM &&
+			offset === this.BASE_CART_SRAM + 0x5555
+			? "FLASH512_V"
+			: "SRAM_V";
+		return this.detectCartridgeSaveType(saveType);
+	}
 	loadRom(rom, process) {
-		// A GBA cartridge header occupies 0xC0 bytes. Reject truncated files
-		// before ROMView or header parsing can read beyond the supplied buffer.
-		if (!rom || typeof rom.byteLength != "number" || rom.byteLength < 0xc0) {
+		// Reject truncated or malformed inputs before changing any cartridge map.
+		if (!this.isValidRom(rom)) {
 			return null;
 		}
 		var cart = {
@@ -965,14 +1168,12 @@ class GameBoyAdvanceMMU {
 			maker: null,
 			memory: rom,
 			saveType: null,
-			hasGPIO: false
+			autoDetectSaveType: false,
+			hasGPIO: false,
+			hasEReader: false
 		};
 
 		var lo = new ROMView(rom);
-		if (lo.view.getUint8(0xb2) != 0x96) {
-			// Not a valid ROM
-			return null;
-		}
 		lo.mmu = this; // Needed for GPIO
 		this.memory[this.REGION_CART0] = lo;
 		this.memory[this.REGION_CART1] = lo;
@@ -1015,6 +1216,7 @@ class GameBoyAdvanceMMU {
 				maker += String.fromCharCode(c);
 			}
 			cart.maker = maker;
+			cart.hasEReader = GBA_EREADER_PRODUCT_CODES.indexOf(cart.code) >= 0;
 
 			// Find savedata type. Typed-array indexOf performs the long ROM scan in
 			// native code instead of allocating a growing string for every byte.
@@ -1092,12 +1294,22 @@ class GameBoyAdvanceMMU {
 					position = romBytes.indexOf(group.firstByte, position + 1);
 				}
 			}
-			if (cart.saveType) {
-				if (cart.saveType == "FLASH_V") {
+			var hasSaveTypeOverride = Object.prototype.hasOwnProperty.call(
+				GBA_SAVE_TYPE_OVERRIDES,
+				cart.code
+			);
+			var forcedNoSave = false;
+			if (hasSaveTypeOverride) {
+				var saveTypeOverride = GBA_SAVE_TYPE_OVERRIDES[cart.code];
+				cart.saveType = saveTypeOverride === "NONE" ? null : saveTypeOverride;
+				forcedNoSave = saveTypeOverride === "NONE";
+			} else if (cart.code.charAt(0) === "F") {
+				// mGBA identifies the Classic NES Series by its F-prefixed product codes.
+				cart.saveType = "EEPROM_V";
+				}
+				if (cart.saveType === "FLASH_V") {
 					// Test ROMs and multicart images may carry a generic FLASH_V
-					// marker before a more specific save-size marker. Search for
-					// those rare overrides with native byte search instead of
-					// scanning a large ROM one JavaScript character at a time.
+					// marker before a more specific save-size marker.
 					var hasMarker = function (marker) {
 						var firstByte = marker.charCodeAt(0);
 						var position = romBytes.indexOf(firstByte, markerEnd);
@@ -1122,51 +1334,19 @@ class GameBoyAdvanceMMU {
 						cart.saveType = "FLASH512_V";
 					}
 				}
-				switch (cart.saveType) {
-					case "FLASH_V":
-						this.save = this.memory[
-							this.REGION_CART_SRAM
-						] = new FlashSavedata(this.SIZE_CART_FLASH512, true, this);
-						break;
-					case "FLASH512_V":
-						this.save = this.memory[
-							this.REGION_CART_SRAM
-						] = new FlashSavedata(this.SIZE_CART_FLASH512, false, this);
-						break;
-					case "FLASH1M_V":
-						this.save = this.memory[
-							this.REGION_CART_SRAM
-						] = new FlashSavedata(this.SIZE_CART_FLASH1M, false, this);
-						break;
-					case "SRAM_V":
-					case "SRAM_F_V":
-						this.save = this.memory[
-							this.REGION_CART_SRAM
-						] = new SRAMSavedata(this.SIZE_CART_SRAM);
-						break;
-					case "EEPROM_V":
-						this.save = this.memory[
-							this.REGION_CART2 + 1
-						] = new EEPROMSavedata(this.SIZE_CART_EEPROM, this);
-						break;
+				cart.autoDetectSaveType =
+					!cart.saveType && !forcedNoSave && cart.code.charAt(0) !== "F";
+				if (cart.saveType) {
+					this.allocateCartridgeSaveData(cart, cart.saveType);
 				}
 			}
-			if (this.save) {
-				this.memory[this.REGION_CART_SRAM_MIRROR] = this.memory[
-					this.REGION_CART_SRAM
-				];
-			}
-		}
 
-		// mGBA identifies Goodboy Galaxy as 32 KiB SRAM with cartridge rumble.
-		// Its ROM header does not reliably advertise the save type, so use the
-		// product code to avoid exposing the game's save writes as ROM data.
-		if (cart.code === "2GBP") {
-			cart.saveType = "SRAM_V";
-			this.save = this.memory[this.REGION_CART_SRAM] = new SRAMSavedata(
-				this.SIZE_CART_SRAM
-			);
-			this.memory[this.REGION_CART_SRAM_MIRROR] = this.save;
+		// The e-Reader also maps cartridge ROM windows to its card scanner.
+		if (
+			cart.hasEReader &&
+			typeof GameBoyAdvanceEReader === "function"
+		) {
+			cart.ereader = new GameBoyAdvanceEReader(this);
 		}
 
 		if (
@@ -1184,6 +1364,13 @@ class GameBoyAdvanceMMU {
 		this.cart = cart;
 		return cart;
 	}
+	queueEReaderCard(data) {
+		return !!(
+			this.cart &&
+			this.cart.ereader &&
+			this.cart.ereader.queueCard(data)
+		);
+	}
 	loadSavedata(save) {
 		if (!this.save) {
 			throw new Error("No cartridge save memory is available");
@@ -1199,7 +1386,9 @@ class GameBoyAdvanceMMU {
 
 		var expectedSize = this.save.buffer.byteLength;
 		var isValidSmallEEPROM =
-			this.save instanceof EEPROMSavedata && input.byteLength == 0x200;
+			this.save instanceof EEPROMSavedata &&
+			input.byteLength == 0x200 &&
+			(this.save.realSize == 0 || this.save.realSize == 0x200);
 		if (
 			!input.byteLength ||
 			(input.byteLength < expectedSize && !isValidSmallEEPROM)
@@ -1257,8 +1446,27 @@ class GameBoyAdvanceMMU {
 		}
 		return offset;
 	}
+	getEReader() {
+		return this.cart && this.cart.ereader;
+	}
+	isEReaderBusAddress(offset) {
+		return (offset & 0x0dfc0000) >= 0x0df80000;
+	}
+	isEReaderFlashAddress(offset) {
+		return (offset & 0x0e00ff80) === 0x0e00ff80;
+	}
 	load8(offset) {
 		var region = offset >>> this.BASE_OFFSET;
+		this.detectCartridgeSRAMAccess(region, offset, false);
+		var eReader = this.getEReader();
+		if (
+			(region === this.REGION_CART_SRAM ||
+				region === this.REGION_CART_SRAM_MIRROR) &&
+			eReader &&
+			this.isEReaderFlashAddress(offset)
+		) {
+			return (eReader.readFlash(offset) << 24) >> 24;
+		}
 		var tiltSensor = this.getTiltSensor(region);
 		if (tiltSensor) {
 			var tiltValue = tiltSensor.read(
@@ -1274,9 +1482,27 @@ class GameBoyAdvanceMMU {
 	}
 	load16(offset) {
 		var region = offset >>> this.BASE_OFFSET;
+		this.detectCartridgeSRAMAccess(region, offset, false);
 		if (offset & 1) {
 			// ARM7TDMI implements an odd-address LDRSH as an LDRSB.
 			return this.load8(offset);
+		}
+		var eReader = this.getEReader();
+		if (
+			region === this.REGION_CART2 + 1 &&
+			eReader &&
+			this.isEReaderBusAddress(offset)
+		) {
+			return (eReader.read(offset) << 16) >> 16;
+		}
+		if (
+			(region === this.REGION_CART_SRAM ||
+				region === this.REGION_CART_SRAM_MIRROR) &&
+			eReader &&
+			this.isEReaderFlashAddress(offset)
+		) {
+			var flashValue = eReader.readFlash(offset);
+			return ((flashValue | (flashValue << 8)) << 16) >> 16;
 		}
 		var alignedOffset = this.normalizeMemoryOffset(
 			region,
@@ -1293,6 +1519,27 @@ class GameBoyAdvanceMMU {
 	}
 	load32(offset) {
 		var region = offset >>> this.BASE_OFFSET;
+		this.detectCartridgeSRAMAccess(region, offset, false);
+		var eReader = this.getEReader();
+		if (
+			region === this.REGION_CART2 + 1 &&
+			eReader &&
+			this.isEReaderBusAddress(offset)
+		) {
+			var aligned = offset & 0x00fffffc;
+			var cartWord = eReader.read(aligned) | (eReader.read(aligned + 2) << 16);
+			var cartRotate = (offset & 3) << 3;
+			return (cartWord >>> cartRotate) | (cartWord << (32 - cartRotate));
+		}
+		if (
+			(region === this.REGION_CART_SRAM ||
+				region === this.REGION_CART_SRAM_MIRROR) &&
+			eReader &&
+			this.isEReaderFlashAddress(offset)
+		) {
+			var flashWord = eReader.readFlash(offset);
+			return (flashWord * 0x01010101) | 0;
+		}
 		var maskedOffset = this.normalizeMemoryOffset(region, offset);
 		var tiltSensor = this.getTiltSensor(region);
 		if (tiltSensor) {
@@ -1305,6 +1552,16 @@ class GameBoyAdvanceMMU {
 	}
 	loadU8(offset) {
 		var region = offset >>> this.BASE_OFFSET;
+		this.detectCartridgeSRAMAccess(region, offset, false);
+		var eReader = this.getEReader();
+		if (
+			(region === this.REGION_CART_SRAM ||
+				region === this.REGION_CART_SRAM_MIRROR) &&
+		eReader &&
+		this.isEReaderFlashAddress(offset)
+		) {
+			return eReader.readFlash(offset);
+		}
 		var maskedOffset = this.normalizeMemoryOffset(region, offset);
 		var tiltSensor = this.getTiltSensor(region);
 		if (tiltSensor) {
@@ -1317,6 +1574,28 @@ class GameBoyAdvanceMMU {
 	}
 	loadU16(offset) {
 		var region = offset >>> this.BASE_OFFSET;
+		this.detectCartridgeSRAMAccess(region, offset, false);
+		var eReader = this.getEReader();
+		if (
+			region === this.REGION_CART2 + 1 &&
+			eReader &&
+			this.isEReaderBusAddress(offset)
+		) {
+			var cartValue = eReader.read(offset & 0xfffffffe);
+			var cartRotate = (offset & 1) << 3;
+			return (cartValue >>> cartRotate) | (cartValue << (32 - cartRotate));
+		}
+		if (
+			(region === this.REGION_CART_SRAM ||
+				region === this.REGION_CART_SRAM_MIRROR) &&
+			eReader &&
+			this.isEReaderFlashAddress(offset)
+		) {
+			var flashValue = eReader.readFlash(offset);
+			flashValue |= flashValue << 8;
+			var flashRotate = (offset & 1) << 3;
+			return (flashValue >>> flashRotate) | (flashValue << (32 - flashRotate));
+		}
 		var saveRegion =
 			region == this.REGION_CART_SRAM ||
 			region == this.REGION_CART_SRAM_MIRROR;
@@ -1335,6 +1614,17 @@ class GameBoyAdvanceMMU {
 	}
 	store8(offset, value) {
 		var region = offset >>> this.BASE_OFFSET;
+		this.detectCartridgeSRAMAccess(region, offset, true);
+		var eReader = this.getEReader();
+		if (
+			(region === this.REGION_CART_SRAM ||
+				region === this.REGION_CART_SRAM_MIRROR) &&
+			eReader &&
+			this.isEReaderFlashAddress(offset)
+		) {
+			eReader.writeFlash(offset, value);
+			return;
+		}
 		var maskedOffset = this.normalizeMemoryOffset(region, offset);
 		var tiltSensor = this.getTiltSensor(region);
 		if (tiltSensor && tiltSensor.write(maskedOffset, value)) {
@@ -1346,6 +1636,29 @@ class GameBoyAdvanceMMU {
 	}
 	store16(offset, value) {
 		var region = offset >>> this.BASE_OFFSET;
+		var eReader = this.getEReader();
+		if (
+			region === this.REGION_CART2 + 1 &&
+			eReader &&
+			this.isEReaderBusAddress(offset)
+		) {
+			eReader.write(offset & 0xfffffffe, value);
+			return;
+		}
+		if (region === this.REGION_CART2 + 1) {
+			this.detectCartridgeSaveType("EEPROM_V");
+		} else {
+			this.detectCartridgeSRAMAccess(region, offset, true);
+		}
+		if (
+			(region === this.REGION_CART_SRAM ||
+				region === this.REGION_CART_SRAM_MIRROR) &&
+			eReader &&
+			this.isEReaderFlashAddress(offset)
+		) {
+			eReader.writeFlash(offset, value >>> ((offset & 1) << 3));
+			return;
+		}
 		var saveRegion =
 			region == this.REGION_CART_SRAM ||
 			region == this.REGION_CART_SRAM_MIRROR;
@@ -1363,6 +1676,31 @@ class GameBoyAdvanceMMU {
 	}
 	store32(offset, value) {
 		var region = offset >>> this.BASE_OFFSET;
+		var eReader = this.getEReader();
+		if (
+			region === this.REGION_CART2 + 1 &&
+			eReader &&
+			this.isEReaderBusAddress(offset)
+		) {
+			var aligned = offset & 0x00fffffc;
+			eReader.write(aligned, value & 0xffff);
+			eReader.write(aligned + 2, value >>> 16);
+			return;
+		}
+		if (region === this.REGION_CART2 + 1) {
+			this.detectCartridgeSaveType("EEPROM_V");
+		} else {
+			this.detectCartridgeSRAMAccess(region, offset, true);
+		}
+		if (
+			(region === this.REGION_CART_SRAM ||
+				region === this.REGION_CART_SRAM_MIRROR) &&
+			eReader &&
+			this.isEReaderFlashAddress(offset)
+		) {
+			eReader.writeFlash(offset, value >>> ((offset & 3) << 3));
+			return;
+		}
 		var saveRegion =
 			region == this.REGION_CART_SRAM ||
 			region == this.REGION_CART_SRAM_MIRROR;
@@ -1453,6 +1791,12 @@ class GameBoyAdvanceMMU {
 		return page;
 	}
 	scheduleDma(number, info) {
+		// Game Pak DRQ is an external cartridge request, not a timing mode.
+		// No cartridge DREQ source is wired into this emulator, so leave DMA3
+		// armed instead of starting it on an unrelated timing event.
+		if (number === 3 && info.drq) {
+			return;
+		}
 		switch (info.timing) {
 			case this.DMA_TIMING_NOW:
 				this.serviceDma(number, info);
@@ -1489,6 +1833,7 @@ class GameBoyAdvanceMMU {
 			dma = this.cpu.irq.dma[i];
 			if (
 				dma.enable &&
+				!(i === 3 && dma.drq) &&
 				dma.timing == this.DMA_TIMING_HBLANK &&
 				(!dma.busyUntil || dma.busyUntil <= eventCycle)
 			) {
@@ -1507,6 +1852,7 @@ class GameBoyAdvanceMMU {
 			dma = this.cpu.irq.dma[i];
 			if (
 				dma.enable &&
+				!(i === 3 && dma.drq) &&
 				dma.timing == this.DMA_TIMING_VBLANK &&
 				(!dma.busyUntil || dma.busyUntil <= eventCycle)
 			) {
@@ -1528,6 +1874,7 @@ class GameBoyAdvanceMMU {
 			vcount >= video.VERTICAL_PIXELS + 2 ||
 			!dma ||
 			!dma.enable ||
+			dma.drq ||
 			dma.timing != this.DMA_TIMING_CUSTOM ||
 			(dma.busyUntil && dma.busyUntil > eventCycle)
 		) {
@@ -1554,6 +1901,8 @@ class GameBoyAdvanceMMU {
 		var wordsRemaining = info.nextCount;
 		var sourceAddress = info.nextSource >>> 0;
 		var destAddress = info.nextDest >>> 0;
+		var dmaLatch = Number.isFinite(info.latch) ? info.latch >>> 0 : 0;
+		info.latch = dmaLatch;
 		if (width == 4) {
 			sourceAddress &= 0xfffffffc;
 			destAddress &= 0xfffffffc;
@@ -1645,12 +1994,26 @@ class GameBoyAdvanceMMU {
 			sourceMask = sourceBlock.mask;
 		}
 
-		if (crossesRegion) {
+		if (crossesRegion || sourceAddress < this.BASE_WORKING_RAM) {
 			while (wordsRemaining--) {
-				word =
-					width == 4
-						? this.load32(sourceAddress)
-						: this.loadU16(sourceAddress);
+				if (sourceAddress >= this.BASE_WORKING_RAM) {
+					word =
+						width == 4
+							? this.load32(sourceAddress)
+							: this.loadU16(sourceAddress);
+					dmaLatch =
+						width == 4
+							? word >>> 0
+							: ((word & 0xffff) * 0x10001) >>> 0;
+					info.latch = dmaLatch;
+				} else {
+					word =
+						width == 4
+							? dmaLatch | 0
+							: (destAddress & 2)
+								? dmaLatch >>> 16
+								: dmaLatch & 0xffff;
+				}
 				if (width == 4) {
 					this.store32(destAddress, word);
 				} else {
@@ -1734,6 +2097,12 @@ class GameBoyAdvanceMMU {
 						dest += destOffset;
 					}
 				}
+			}
+			if (transferCount && sourceStartAddress >= this.BASE_WORKING_RAM) {
+				info.latch =
+					width == 4
+						? word >>> 0
+						: ((word & 0xffff) * 0x10001) >>> 0;
 			}
 		} else {
 			this.core.WARN("Invalid DMA");

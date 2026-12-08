@@ -65,6 +65,7 @@ test("UART control register reports mode and FIFO status and clears errors on re
 	assert.equal(control & 0x0020, 0x0020, "empty RX FIFO reports empty");
 	assert.equal(control & 0x0100, 0x0100);
 	assert.equal(machine.io.loadU16(machine.io.RCNT) & 0x0003, 0x0001);
+	assert.equal(machine.io.loadU16(machine.io.RCNT) & 0x000c, 0x000c, "unused UART input pins idle high");
 	machine.sio.setUARTCTS(true);
 	assert.equal(machine.io.loadU16(machine.io.RCNT) & 0x0001, 0);
 
@@ -86,6 +87,27 @@ test("UART control register reports mode and FIFO status and clears errors on re
 	assert.equal(control & 0x0040, 0x0040, "receive overflow sets error");
 	assert.equal(machine.io.loadU16(machine.io.SIOCNT) & 0x0040, 0);
 	assert.equal(machine.interrupts.length, 2, "RX FIFO full and overflow request IRQs");
+});
+
+test("UART mode leaves multiplayer data registers readable as I/O backing", () => {
+	const machine = makeMachine();
+	const registers = [
+		machine.io.SIOMULTI0,
+		machine.io.SIOMULTI1,
+		machine.io.SIOMULTI2,
+		machine.io.SIOMULTI3
+	];
+	const values = [0x1234, 0x5678, 0x9abc, 0xdef0];
+	enterUART(machine);
+	machine.core.STUB = () => {};
+	registers.forEach((address, index) => {
+		machine.io.store16(address, values[index]);
+	});
+	machine.core.STUB = (message) => { throw new Error(message); };
+
+	registers.forEach((address, index) => {
+		assert.equal(machine.io.loadU16(address), values[index]);
+	});
 });
 
 test("UART non-FIFO transmit honors enable, CTS, frame settings, baud timing, and IRQ", () => {

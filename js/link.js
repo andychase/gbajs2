@@ -178,10 +178,10 @@
 		}
 		if (message.type === "bye") {
 			this.peers.delete(message.sessionId);
-			this.conflicts.delete(message.sessionId);
 			this.incompatiblePeers.delete(message.sessionId);
 			this.normalReadyPeers.delete(message.sessionId);
 			this.uartReadyPeers.delete(message.sessionId);
+			this.rebuildConflicts();
 			this.refreshUARTCTS();
 			this.refreshStatus();
 			return;
@@ -190,6 +190,7 @@
 			this.peers.delete(message.sessionId);
 			this.normalReadyPeers.delete(message.sessionId);
 			this.uartReadyPeers.delete(message.sessionId);
+			this.rebuildConflicts();
 			this.refreshUARTCTS();
 			this.incompatiblePeers.set(message.sessionId, {
 				lastSeen: this.now()
@@ -299,13 +300,6 @@
 		var nextSioMode = this.isValidSioMode(message.sioMode)
 			? message.sioMode
 			: undefined;
-		var collided = message.playerId === this.playerId;
-		for (var iterator = this.peers.values(), next = iterator.next(); !next.done; next = iterator.next()) {
-			if (next.value.playerId === message.playerId && next.value.sessionId !== message.sessionId) {
-				this.conflicts.add(next.value.sessionId);
-				collided = true;
-			}
-		}
 		this.peers.set(message.sessionId, {
 			sessionId: message.sessionId,
 			playerId: message.playerId,
@@ -320,11 +314,7 @@
 			this.uartReadyPeers.delete(message.sessionId);
 		}
 		this.incompatiblePeers.delete(message.sessionId);
-		if (collided) {
-			this.conflicts.add(message.sessionId);
-		} else {
-			this.conflicts.delete(message.sessionId);
-		}
+		this.rebuildConflicts();
 		this.refreshUARTCTS();
 		if (!message.reply) {
 			this.send("hello", { reply: true });
@@ -346,6 +336,22 @@
 		}
 	};
 
+	LocalLink.prototype.rebuildConflicts = function () {
+		this.conflicts.clear();
+		var firstSessionByPlayer = new Map();
+		this.peers.forEach(function (peer, sessionId) {
+			if (peer.playerId === this.playerId) {
+				this.conflicts.add(sessionId);
+			}
+			if (firstSessionByPlayer.has(peer.playerId)) {
+				this.conflicts.add(firstSessionByPlayer.get(peer.playerId));
+				this.conflicts.add(sessionId);
+			} else {
+				firstSessionByPlayer.set(peer.playerId, sessionId);
+			}
+		}, this);
+	};
+
 	LocalLink.prototype.expirePeers = function () {
 		var now = this.now();
 		var expired = [];
@@ -361,12 +367,12 @@
 		});
 		for (var i = 0; i < expired.length; ++i) {
 			this.peers.delete(expired[i]);
-			this.conflicts.delete(expired[i]);
 			this.incompatiblePeers.delete(expired[i]);
 			this.normalReadyPeers.delete(expired[i]);
 			this.uartReadyPeers.delete(expired[i]);
 		}
 		if (expired.length) {
+			this.rebuildConflicts();
 			this.refreshUARTCTS();
 			this.refreshStatus();
 		}
@@ -766,9 +772,6 @@
 			return;
 		}
 		this.sendNormalStart(round);
-		if (round.deadlineReached) {
-			this.completeNormalRound(round, true);
-		}
 	};
 
 	LocalLink.prototype.receiveNormalStart = function (message) {

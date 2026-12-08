@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: [18.x, 22.x, 24.x]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node-version }}
+      - name: Run regression suite
+        run: npm test
+      - name: Check out pinned compatibility ROM source
+        if: matrix.node-version == '22.x'
+        uses: actions/checkout@v7
+        with:
+          repository: cadfan/gba-accuracy-tests
+          ref: 768f13816b2c138a84e0a661759b2713efde1efc
+          path: accuracy-framework
+          persist-credentials: false
+      - name: Download and stage compatibility ROMs
+        if: matrix.node-version == '22.x'
+        run: |
+          python3 accuracy-framework/scripts/download_roms.py --suite jsmolka
+          python3 accuracy-framework/scripts/download_roms.py --suite fuzzarm
+          python3 accuracy-framework/scripts/download_roms.py --suite armwrestler
+          mkdir -p accuracy/roms/jsmolka accuracy/roms/fuzzarm accuracy/roms/armwrestler
+          cp -R accuracy-framework/roms/jsmolka/. accuracy/roms/jsmolka/
+          cp -R accuracy-framework/roms/fuzzarm/. accuracy/roms/fuzzarm/
+          cp -R accuracy-framework/roms/armwrestler/. accuracy/roms/armwrestler/
+      - name: Run pinned ROM compatibility smoke
+        if: matrix.node-version == '22.x'
+        run: npm run accuracy:smoke

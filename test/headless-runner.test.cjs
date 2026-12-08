@@ -50,6 +50,44 @@ function makeDiagnosticRom() {
 	return rom;
 }
 
+function makeAudioDiagnosticRom() {
+	const rom = Buffer.alloc(0x200);
+	rom.writeUInt32LE(0xea00002e, 0x00); // Branch to the audio setup at 0xC0.
+	rom.write("AUDIO TEST", 0xa0, "ascii");
+	rom.write("AUDI", 0xac, "ascii");
+	rom[0xb2] = 0x96;
+	const writes = [
+		[0x04000084, 0x0080], // Enable the master sound circuit.
+		[0x04000080, 0x1177], // Route channel 1 to both speakers at full volume.
+		[0x04000062, 0xf080], // Channel 1: 50% duty, maximum initial volume.
+		[0x04000064, 0x8700] // Trigger channel 1 at a stable tone frequency.
+	];
+	const instructions = [];
+	const literals = [];
+	const codeAddress = 0x080000c0;
+	const loopAddress = codeAddress + (writes.length * 3 + 1) * 4;
+	const literalAddress = loopAddress + 4;
+	for (const [address, value] of writes) {
+		const addressLiteral = literalAddress + literals.length * 4;
+		literals.push(address);
+		const addressLdr = codeAddress + instructions.length * 4;
+		instructions.push(0xe59f0000 | (addressLiteral - (addressLdr + 8)));
+		const valueLiteral = literalAddress + literals.length * 4;
+		literals.push(value);
+		const valueLdr = codeAddress + instructions.length * 4;
+		instructions.push(0xe59f1000 | (valueLiteral - (valueLdr + 8)));
+		instructions.push(0xe1c010b0); // strh r1, [r0]
+	}
+	instructions.push(0xeafffffe); // b .
+	instructions.forEach((instruction, index) => {
+		rom.writeUInt32LE(instruction >>> 0, codeAddress - 0x08000000 + index * 4);
+	});
+	literals.forEach((value, index) => {
+		rom.writeUInt32LE(value >>> 0, literalAddress - 0x08000000 + index * 4);
+	});
+	return rom;
+}
+
 function makeSramRom() {
 	const rom = Buffer.alloc(0x400);
 	rom.writeUInt32LE(0xea00007e, 0x00); // Branch to code at 0x200.
@@ -66,6 +104,12 @@ function makeSramRom() {
 		],
 		0x200
 	);
+	return rom;
+}
+
+function makeRtcSramRom() {
+	const rom = makeSramRom();
+	rom.write("SIIRTC_V", 0x180, "ascii");
 	return rom;
 }
 
@@ -93,7 +137,7 @@ function makeFlashRom() {
 	const rom = Buffer.alloc(0x300);
 	rom.writeUInt32LE(0xea00007e, 0x00); // Branch to code at 0x200.
 	rom.write("FLASH SMOKE", 0xa0, "ascii");
-	rom.write("FLSH", 0xac, "ascii");
+	rom.write("SMK1", 0xac, "ascii");
 	rom[0xb2] = 0x96;
 	rom.write("FLASH512_V", 0xe4, "ascii");
 	rom.set(
@@ -200,6 +244,41 @@ test("headless runner executes ARM code and captures mode-3 VRAM colors", () => 
 		crypto.createHash("sha256").update(second.framebuffer).digest("hex")
 	);
 	assert.equal(first.cycles, second.cycles);
+});
+
+test("headless runner defaults to emibios and accepts a BIOS override", () => {
+	const rom = makeDiagnosticRom();
+	const defaultRun = runHeadlessRom({ rom, frames: 3 });
+	const emibiosRun = runHeadlessRom({
+		rom,
+		frames: 3,
+		bios: fs.readFileSync(path.join(__dirname, "../resources/emibios.bin"))
+	});
+	assert.equal(defaultRun.cycles, emibiosRun.cycles);
+	assert.deepEqual(defaultRun.framebuffer, emibiosRun.framebuffer);
+});
+
+test("headless runner captures deterministic PCM from the emulated sound hardware", () => {
+	const rom = makeAudioDiagnosticRom();
+	const first = runHeadlessRom({ rom, frames: 4, captureAudio: true });
+	const second = runHeadlessRom({ rom, frames: 4, captureAudio: true });
+
+	assert.ok(first.audio.sampleCount > 0);
+	assert.ok(first.audioPcm.some((byte) => byte !== 0));
+	assert.equal(first.audio.pcmSha256.length, 64);
+	assert.equal(first.audio.sampleCount, 2031);
+	assert.equal(
+		first.audio.pcmSha256,
+		"ed9b6a401b478968e34b990471746e0c68dcd77e85e6717a7497f189bca34583"
+	);
+	assert.equal(first.audioPcm.length, first.audio.sampleCount * 4);
+	assert.equal(
+		crypto.createHash("sha256").update(first.audioPcm).digest("hex"),
+		first.audio.pcmSha256
+	);
+	assert.deepEqual(first.audio, second.audio);
+	assert.equal(first.audio.sampleRateChanges[0].sampleRate, 32768);
+	assert.equal(first.audio.rateChangesTruncated, false);
 });
 
 test("emulator benchmark reports repeatable emulation and software-renderer samples", () => {
@@ -319,6 +398,28 @@ test("headless runner executes cartridge SRAM writes and returns a raw save", ()
 	assert.equal(result.saveData.length, 0x8000);
 	assert.equal(result.saveData[0], 0x5a);
 	assert.equal(result.saveData[1], 0xff);
+});
+
+test("headless .sav output and input preserve the mGBA RTC footer", () => {
+	const rom = makeRtcSramRom();
+	const before = Math.floor(Date.now() / 1000);
+	const exported = runHeadlessRom({ rom, frames: 3 });
+	assert.ok(exported.saveData);
+	assert.equal(exported.saveData.length, 0x8000 + 16);
+	assert.equal(exported.saveData[0], 0x5a);
+	assert.equal(exported.saveData[0x8000 + 7], 0x40);
+	const latch = exported.saveData.readBigUInt64LE(0x8000 + 8);
+	assert.ok(latch >= BigInt(before));
+	assert.ok(latch <= BigInt(Math.floor(Date.now() / 1000)));
+
+	const restored = runHeadlessRom({
+		rom,
+		frames: 3,
+		saveData: exported.saveData
+	});
+	assert.equal(restored.saveData.length, 0x8000 + 16);
+	assert.equal(restored.saveData[0], 0x5a);
+	assert.equal(restored.saveData[0x8000 + 7], 0x40);
 });
 
 test("headless runner loads a raw save before the ROM reads and writes SRAM", () => {

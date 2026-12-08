@@ -81,6 +81,7 @@
 			: null;
 		var samples = {
 			emulationFrameMs: [],
+			gamepadPollMs: [],
 			renderSubmissionMs: [],
 			workerRenderMs: [],
 			workerRoundTripMs: [],
@@ -95,6 +96,7 @@
 		};
 		var counters = {
 			advanceCalls: 0,
+			gamepadPollCalls: 0,
 			framesPosted: 0,
 			framesReceived: 0,
 			frameBuffersReturned: 0,
@@ -109,6 +111,8 @@
 		var softwareFrameMs = 0;
 		var startedAt = now();
 		var performanceObserver = null;
+		var heapTimer = null;
+		var profilingAttempted = false;
 
 		function patch(target, key, makeWrapper) {
 			if (!target || typeof target[key] !== "function") {
@@ -130,170 +134,224 @@
 			});
 		}
 
-		patch(core, "advanceFrame", function (original) {
-			return function () {
-				var before = now();
-				try {
-					return original.apply(this, arguments);
-				} finally {
-					addSample(samples, "emulationFrameMs", now() - before);
-					++counters.advanceCalls;
-				}
-			};
-		});
-
-		patch(renderPath, "startDraw", function (original) {
-			return function () {
-				if (!worker) {
-					softwareFrameMs = 0;
-				}
-				var result = original.apply(this, arguments);
-				if (this.skipFrame) {
-					++counters.skippedFrames;
-				}
-				counters.maxRenderDelay = Math.max(
-					counters.maxRenderDelay,
-					Number(this.delay) || 0
-				);
-				return result;
-			};
-		});
-
-		if (worker) {
-			patch(renderPath, "finishDraw", function (original) {
+		try {
+			patch(core, "advanceFrame", function (original) {
 				return function () {
 					var before = now();
 					try {
 						return original.apply(this, arguments);
 					} finally {
-						addSample(samples, "renderSubmissionMs", now() - before);
+						addSample(samples, "emulationFrameMs", now() - before);
+						++counters.advanceCalls;
 					}
 				};
 			});
-			patch(worker, "postMessage", function (original) {
-				return function (message, transferList) {
-					if (message && message.type === "finish") {
-						workerStartedAt.set(message.frame, now());
-						++counters.framesPosted;
-						addSample(
-							samples,
-							"transferredBytes",
-							transferListBytes(transferList)
-						);
-						addSample(
-							samples,
-							"scanlineQueues",
-							message.scanlines ? message.scanlines.length : 0
-						);
-					} else if (message && message.type === "backing") {
-						++counters.frameBuffersReturned;
-						addSample(
-							samples,
-							"returnedBackingBytes",
-							transferListBytes(transferList)
-						);
+
+			patch(core.keypad, "pollGamepads", function (original) {
+				return function () {
+					var before = now();
+					try {
+						return original.apply(this, arguments);
+					} finally {
+						addSample(samples, "gamepadPollMs", now() - before);
+						++counters.gamepadPollCalls;
 					}
-					return original.apply(this, arguments);
 				};
 			});
-			patch(worker, "onmessage", function (original) {
-				return function (event) {
-					var data = event && event.data;
-					if (data && data.type === "finish") {
-						++counters.framesReceived;
-						addSample(
-							samples,
-							"workerToMainBytes",
-							byteLength(data.backing)
-						);
-						addSample(samples, "workerRenderMs", data.renderMs);
-						if (workerStartedAt.has(data.frame)) {
+
+			patch(renderPath, "startDraw", function (original) {
+				return function () {
+					if (!worker) {
+						softwareFrameMs = 0;
+					}
+					var result = original.apply(this, arguments);
+					if (this.skipFrame) {
+						++counters.skippedFrames;
+					}
+					counters.maxRenderDelay = Math.max(
+						counters.maxRenderDelay,
+						Number(this.delay) || 0
+					);
+					return result;
+				};
+			});
+
+			if (worker) {
+				patch(renderPath, "finishDraw", function (original) {
+					return function () {
+						var before = now();
+						try {
+							return original.apply(this, arguments);
+						} finally {
+							addSample(samples, "renderSubmissionMs", now() - before);
+						}
+					};
+				});
+				patch(worker, "postMessage", function (original) {
+					return function (message, transferList) {
+						if (message && message.type === "finish") {
+							workerStartedAt.set(message.frame, now());
+							++counters.framesPosted;
 							addSample(
 								samples,
-								"workerRoundTripMs",
-								now() - workerStartedAt.get(data.frame)
+								"transferredBytes",
+								transferListBytes(transferList)
 							);
-							workerStartedAt.delete(data.frame);
+							addSample(
+								samples,
+								"scanlineQueues",
+								message.scanlines ? message.scanlines.length : 0
+							);
+						} else if (message && message.type === "backing") {
+							++counters.frameBuffersReturned;
+							addSample(
+								samples,
+								"returnedBackingBytes",
+								transferListBytes(transferList)
+							);
 						}
-					}
-					return original.call(this, event);
-				};
-			});
-			if (typeof renderPath.setProfilingEnabled === "function") {
-				renderPath.setProfilingEnabled(true);
-			}
-		} else if (renderPath && renderPath.drawScanline) {
-			patch(renderPath, "drawScanline", function (original) {
-				return function () {
-					var before = now();
-					try {
 						return original.apply(this, arguments);
-					} finally {
-						softwareFrameMs += now() - before;
-						++counters.softwareScanlines;
-					}
-				};
-			});
-			patch(renderPath, "finishDraw", function (original) {
-				return function () {
-					addSample(samples, "softwareRenderMs", softwareFrameMs);
-					return original.apply(this, arguments);
-				};
-			});
-		}
-
-		function sampleHeap() {
-			var memory = root.performance && root.performance.memory;
-			if (memory && Number.isFinite(memory.usedJSHeapSize)) {
-				addSample(samples, "heapBytes", memory.usedJSHeapSize);
-			}
-		}
-		sampleHeap();
-		var heapTimer = root.setInterval(sampleHeap, 1000);
-		if (typeof root.PerformanceObserver === "function") {
-			try {
-				var supportedTypes = root.PerformanceObserver.supportedEntryTypes || [];
-				var observedTypes = [];
-				if (supportedTypes.indexOf("longtask") >= 0) {
-					observedTypes.push("longtask");
-				}
-				if (supportedTypes.indexOf("gc") >= 0) {
-					observedTypes.push("gc");
-				}
-				if (observedTypes.length) {
-					performanceObserver = new root.PerformanceObserver(function (list) {
-						var entries = list.getEntries();
-						for (var i = 0; i < entries.length; ++i) {
-							var entry = entries[i];
-							if (entry.entryType === "longtask") {
-								++counters.longTasks;
-								addSample(samples, "longTaskMs", entry.duration);
-							} else if (entry.entryType === "gc") {
-								++counters.gcEvents;
-								addSample(samples, "gcDurationMs", entry.duration);
+					};
+				});
+				patch(worker, "onmessage", function (original) {
+					return function (event) {
+						var data = event && event.data;
+						if (data && data.type === "finish") {
+							++counters.framesReceived;
+							addSample(
+								samples,
+								"workerToMainBytes",
+								byteLength(data.backing)
+							);
+							addSample(samples, "workerRenderMs", data.renderMs);
+							if (workerStartedAt.has(data.frame)) {
+								addSample(
+									samples,
+									"workerRoundTripMs",
+									now() - workerStartedAt.get(data.frame)
+								);
+								workerStartedAt.delete(data.frame);
 							}
 						}
-					});
-					performanceObserver.observe({ entryTypes: observedTypes });
+						return original.call(this, event);
+					};
+				});
+				if (typeof renderPath.setProfilingEnabled === "function") {
+					profilingAttempted = true;
+					renderPath.setProfilingEnabled(true);
 				}
-			} catch (error) {
-				performanceObserver = null;
+			} else if (renderPath && renderPath.drawScanline) {
+				patch(renderPath, "drawScanline", function (original) {
+					return function () {
+						var before = now();
+						try {
+							return original.apply(this, arguments);
+						} finally {
+							softwareFrameMs += now() - before;
+							++counters.softwareScanlines;
+						}
+					};
+				});
+				patch(renderPath, "finishDraw", function (original) {
+					return function () {
+						addSample(samples, "softwareRenderMs", softwareFrameMs);
+						return original.apply(this, arguments);
+					};
+				});
 			}
-		}
 
-		activeRun = {
-			core: core,
-			renderPath: renderPath,
-			worker: worker,
-			samples: samples,
-			counters: counters,
-			restores: restores,
-			workerStartedAt: workerStartedAt,
-			startedAt: startedAt,
-			heapTimer: heapTimer,
-			performanceObserver: performanceObserver
-		};
-		return { started: true, renderPath: worker ? "worker" : "software" };
+			function sampleHeap() {
+				var memory = root.performance && root.performance.memory;
+				if (memory && Number.isFinite(memory.usedJSHeapSize)) {
+					addSample(samples, "heapBytes", memory.usedJSHeapSize);
+				}
+			}
+			sampleHeap();
+			heapTimer = root.setInterval(sampleHeap, 1000);
+			if (typeof root.PerformanceObserver === "function") {
+				try {
+					var supportedTypes = root.PerformanceObserver.supportedEntryTypes || [];
+					var observedTypes = [];
+					if (supportedTypes.indexOf("longtask") >= 0) {
+						observedTypes.push("longtask");
+					}
+					if (supportedTypes.indexOf("gc") >= 0) {
+						observedTypes.push("gc");
+					}
+					if (observedTypes.length) {
+						performanceObserver = new root.PerformanceObserver(function (list) {
+							var entries = list.getEntries();
+							for (var i = 0; i < entries.length; ++i) {
+								var entry = entries[i];
+								if (entry.entryType === "longtask") {
+									++counters.longTasks;
+									addSample(samples, "longTaskMs", entry.duration);
+								} else if (entry.entryType === "gc") {
+									++counters.gcEvents;
+									addSample(samples, "gcDurationMs", entry.duration);
+								}
+							}
+						});
+						performanceObserver.observe({ entryTypes: observedTypes });
+					}
+				} catch (error) {
+					if (performanceObserver) {
+						try {
+							performanceObserver.disconnect();
+						} catch (disconnectError) {
+							// Observer setup is optional; a failed disconnect must not block sampling.
+						}
+					}
+					performanceObserver = null;
+				}
+			}
+
+			activeRun = {
+				core: core,
+				renderPath: renderPath,
+				worker: worker,
+				samples: samples,
+				counters: counters,
+				restores: restores,
+				workerStartedAt: workerStartedAt,
+				startedAt: startedAt,
+				heapTimer: heapTimer,
+				performanceObserver: performanceObserver
+			};
+			return { started: true, renderPath: worker ? "worker" : "software" };
+		} catch (error) {
+			var cleanupErrors = [];
+			function cleanup(label, callback) {
+				try {
+					callback();
+				} catch (cleanupError) {
+					cleanupErrors.push(label + ": " + (cleanupError.message || cleanupError));
+				}
+			}
+			if (profilingAttempted && renderPath &&
+				typeof renderPath.setProfilingEnabled === "function") {
+				cleanup("disable renderer profiling", function () {
+					renderPath.setProfilingEnabled(false);
+				});
+			}
+			if (heapTimer !== null) {
+				cleanup("clear heap timer", function () { root.clearInterval(heapTimer); });
+			}
+			if (performanceObserver) {
+				cleanup("disconnect performance observer", function () {
+					performanceObserver.disconnect();
+				});
+			}
+			for (var restoreIndex = restores.length - 1; restoreIndex >= 0; --restoreIndex) {
+				(function (restore) {
+					cleanup("restore instrumented method", restore);
+				})(restores[restoreIndex]);
+			}
+			if (cleanupErrors.length) {
+				error.cleanupErrors = cleanupErrors;
+			}
+			throw error;
+		}
 	}
 
 	function stop() {
@@ -301,18 +359,34 @@
 			throw new Error("No GBA performance sample is running");
 		}
 		var run = activeRun;
-		var endedAt = now();
+		activeRun = null;
+		var cleanupErrors = [];
+		function cleanup(label, callback) {
+			try {
+				callback();
+			} catch (error) {
+				cleanupErrors.push(label + ": " + (error.message || error));
+			}
+		}
+		var endedAt = run.startedAt;
+		cleanup("read sample end time", function () { endedAt = now(); });
 		if (run.renderPath && typeof run.renderPath.setProfilingEnabled === "function") {
-			run.renderPath.setProfilingEnabled(false);
+			cleanup("disable renderer profiling", function () {
+				run.renderPath.setProfilingEnabled(false);
+			});
 		}
 		if (run.heapTimer !== null) {
-			root.clearInterval(run.heapTimer);
+			cleanup("clear heap timer", function () { root.clearInterval(run.heapTimer); });
 		}
 		if (run.performanceObserver) {
-			run.performanceObserver.disconnect();
+			cleanup("disconnect performance observer", function () {
+				run.performanceObserver.disconnect();
+			});
 		}
 		for (var i = run.restores.length - 1; i >= 0; --i) {
-			run.restores[i]();
+			(function (restore) {
+				cleanup("restore instrumented method", restore);
+			})(run.restores[i]);
 		}
 		var elapsedMs = endedAt - run.startedAt;
 		var mainToWorkerBytesPerFrame = average(run.samples.transferredBytes);
@@ -331,6 +405,7 @@
 				? (run.counters.advanceCalls * 1000) / elapsedMs
 				: 0,
 			advanceCalls: run.counters.advanceCalls,
+			gamepadPollCalls: run.counters.gamepadPollCalls,
 			framesPosted: run.counters.framesPosted,
 			framesReceived: run.counters.framesReceived,
 			frameBuffersReturned: run.counters.frameBuffersReturned,
@@ -338,6 +413,7 @@
 			softwareScanlines: run.counters.softwareScanlines,
 			maxRenderDelay: run.counters.maxRenderDelay,
 			workerFramesStillPending: run.workerStartedAt.size,
+			cleanupErrors: cleanupErrors,
 			transferredBytesPerFrame: mainToWorkerBytesPerFrame,
 			workerToMainBytesPerFrame: workerToMainBytesPerFrame,
 			returnedBackingBytesPerFrame: returnedBackingBytesPerFrame,
@@ -355,6 +431,7 @@
 			},
 			samples: {
 				emulationFrameMs: summarize(run.samples.emulationFrameMs),
+				gamepadPollMs: summarize(run.samples.gamepadPollMs),
 				renderSubmissionMs: summarize(run.samples.renderSubmissionMs),
 				workerRenderMs: summarize(run.samples.workerRenderMs),
 				workerRoundTripMs: summarize(run.samples.workerRoundTripMs),
@@ -369,7 +446,6 @@
 			},
 			rawSamples: run.samples
 		};
-		activeRun = null;
 		return report;
 	}
 
@@ -390,6 +466,7 @@
 			skippedFrames: report.skippedFrames,
 			maxRenderDelay: report.maxRenderDelay,
 			workerFramesStillPending: report.workerFramesStillPending,
+			cleanupErrors: report.cleanupErrors,
 			transferBytesPerFrame: {
 				mainToWorkerScanlineData: report.transferredBytesPerFrame,
 				workerToMainFrameBuffer: report.workerToMainBytesPerFrame,
@@ -402,6 +479,10 @@
 				workerRoundTrip: report.samples.workerRoundTripMs,
 				mainThreadSubmission: report.samples.renderSubmissionMs,
 				softwareRenderer: report.samples.softwareRenderMs
+			},
+			input: {
+				gamepadPollCalls: report.gamepadPollCalls,
+				gamepadPollTimeMs: report.samples.gamepadPollMs
 			},
 			memory: report.heapUsage,
 			mainThreadLongTasks: {
@@ -461,9 +542,15 @@
 				output.textContent = "";
 				status.textContent = "采样中：" + result.renderPath + " 渲染路径";
 			} catch (error) {
-				status.textContent = error && error.message
-					? error.message
-					: String(error);
+				var message = error && error.message ? error.message : String(error);
+				if (error && error.cleanupErrors && error.cleanupErrors.length) {
+					message += "；回滚清理警告：" + error.cleanupErrors.join("；");
+				}
+				status.textContent = message;
+			} finally {
+				var sampling = root.gbaPerf.isRunning();
+				startButton.disabled = sampling;
+				stopButton.disabled = !sampling;
 			}
 		});
 		stopButton.addEventListener("click", function () {
@@ -472,13 +559,20 @@
 				root.gbaPerf.lastReport = report;
 				startButton.disabled = false;
 				stopButton.disabled = true;
-				status.textContent = "采样完成：" + report.advanceCalls + " 帧，" +
-					(report.elapsedMs / 1000).toFixed(1) + " 秒";
-				output.textContent = JSON.stringify(reportForPanel(report), null, 2);
-			} catch (error) {
-				status.textContent = error && error.message
-					? error.message
-					: String(error);
+				status.textContent = report.cleanupErrors.length
+					? "采样已结束，但部分清理失败：" + report.cleanupErrors.join("；")
+					: "采样完成：" + report.advanceCalls + " 帧，" +
+						(report.elapsedMs / 1000).toFixed(1) + " 秒";
+					output.textContent = JSON.stringify(reportForPanel(report), null, 2);
+				} catch (error) {
+					var message = error && error.message ? error.message : String(error);
+					status.textContent = root.gbaPerf.isRunning()
+						? "无法结束采样：" + message
+						: "采样已结束，但报告处理失败：" + message;
+			} finally {
+				var sampling = root.gbaPerf.isRunning();
+				startButton.disabled = sampling;
+				stopButton.disabled = !sampling;
 			}
 		});
 	}

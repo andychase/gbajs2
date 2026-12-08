@@ -37,6 +37,9 @@ const STANDARD_PAD_BUTTONS = [
 ];
 const CHECKPOINT_FORMAT = "gbajs2-headless-checkpoint";
 const CHECKPOINT_VERSION = 3;
+const AUDIO_CAPTURE_RING_SIZE = 1 << 17;
+const MAX_AUDIO_RATE_CHANGES = 4096;
+const MAX_AUDIO_CAPTURE_BYTES = 256 * 1024 * 1024;
 
 function productionScripts() {
 	const html = fs.readFileSync(path.join(PROJECT_ROOT, "index.html"), "utf8");
@@ -323,6 +326,98 @@ function toBgr555(imageData) {
 	return output;
 }
 
+function installHeadlessAudioCapture(gba) {
+	const audio = gba.audio;
+	const capacity = AUDIO_CAPTURE_RING_SIZE;
+	audio.buffers = [new Float32Array(capacity), new Float32Array(capacity)];
+	audio.maxSamples = capacity;
+	audio.sampleMask = capacity - 1;
+	audio.samplePointer = 0;
+	audio.outputPointer = 0;
+	let readPointer = 0;
+	let sampleCount = 0;
+	let currentFrame = 0;
+	let rateChangesTruncated = false;
+	const pcmChunks = [];
+	const hash = crypto.createHash("sha256");
+	const sampleRateChanges = [{
+		frame: 0,
+		cycle: gba.cpu.cycles,
+		sampleRate: audio.sampleRate
+	}];
+	const originalWriteSoundBias = audio.writeSoundBias;
+	audio.writeSoundBias = function (value) {
+		const previousSampleRate = this.sampleRate;
+		const result = originalWriteSoundBias.call(this, value);
+		if (this.sampleRate !== previousSampleRate) {
+			if (sampleRateChanges.length < MAX_AUDIO_RATE_CHANGES) {
+				sampleRateChanges.push({
+					frame: currentFrame,
+					cycle: gba.cpu.cycles,
+					sampleRate: this.sampleRate
+				});
+			} else {
+				rateChangesTruncated = true;
+			}
+		}
+		return result;
+	};
+
+	function drain() {
+		const endPointer = audio.samplePointer;
+		const count = (endPointer - readPointer) & audio.sampleMask;
+		if (!count) {
+			readPointer = endPointer;
+			return;
+		}
+		if (count >= capacity) {
+			throw new Error("Headless audio capture ring overflowed");
+		}
+		if ((sampleCount + count) * 4 > MAX_AUDIO_CAPTURE_BYTES) {
+			throw new RangeError("Headless PCM capture exceeds the 256 MiB safety limit");
+		}
+		const pcm = Buffer.allocUnsafe(count * 4);
+		for (let index = 0; index < count; ++index) {
+			const ringIndex = (readPointer + index) & audio.sampleMask;
+			const left = Number.isFinite(audio.buffers[0][ringIndex])
+				? audio.buffers[0][ringIndex]
+				: 0;
+			const right = Number.isFinite(audio.buffers[1][ringIndex])
+				? audio.buffers[1][ringIndex]
+				: 0;
+			pcm.writeInt16LE(Math.max(-32768, Math.min(32767, Math.round(left * 32768))), index * 4);
+			pcm.writeInt16LE(Math.max(-32768, Math.min(32767, Math.round(right * 32768))), index * 4 + 2);
+		}
+		hash.update(pcm);
+		pcmChunks.push(pcm);
+		sampleCount += count;
+		readPointer = endPointer;
+	}
+
+	return {
+		setFrame(frame) {
+			currentFrame = frame;
+		},
+		drain,
+		finish() {
+			drain();
+			audio.writeSoundBias = originalWriteSoundBias;
+			return {
+				metadata: {
+					pcmSha256: hash.digest("hex"),
+					sampleCount: sampleCount,
+					sampleRateChanges: sampleRateChanges,
+					rateChangesTruncated: rateChangesTruncated
+				},
+				pcm: Buffer.concat(pcmChunks)
+			};
+		},
+		cleanup() {
+			audio.writeSoundBias = originalWriteSoundBias;
+		}
+	};
+}
+
 function runHeadlessRom(options) {
 	if (!options || !Number.isSafeInteger(options.frames) || options.frames < 1) {
 		throw new TypeError("A positive frame count is required");
@@ -335,6 +430,12 @@ function runHeadlessRom(options) {
 		: 0;
 	if (!Number.isSafeInteger(warmupFrames) || warmupFrames < 0) {
 		throw new TypeError("Warm-up frame count must be a non-negative integer");
+	}
+	if (options.captureAudio !== undefined && typeof options.captureAudio !== "boolean") {
+		throw new TypeError("Audio capture must be enabled with a boolean option");
+	}
+	if (options.directBoot !== undefined && typeof options.directBoot !== "boolean") {
+		throw new TypeError("Direct boot must be enabled with a boolean option");
 	}
 	const totalFrames = options.frames + warmupFrames;
 	if (totalFrames > 1000000) {
@@ -361,7 +462,8 @@ function runHeadlessRom(options) {
 	let renderedScanlines = 0;
 	let restoreScanline = null;
 	let restoreStep = null;
-	const defaultBios = vm.runInContext("biosBin", context);
+	let audioCapture = null;
+	const defaultBios = vm.runInContext("emibiosBin", context);
 	const bios = options.bios ? toArrayBuffer(options.bios, "BIOS") : defaultBios;
 	const { inputSchedule = new Map() } = options;
 	const schedule = inputSchedule instanceof Map
@@ -370,10 +472,13 @@ function runHeadlessRom(options) {
 
 	try {
 		gba.setCanvas(canvas);
-		gba.setBios(bios, !!options.bios);
+		gba.setBios(bios, true);
 		const romSetupStart = profile ? performance.now() : 0;
 		if (!gba.setRom(rom)) {
 			throw new Error("ROM is invalid or shorter than a GBA cartridge header");
+		}
+		if (options.directBoot) {
+			gba.cpu.resetCPU(0x08000000);
 		}
 		const romSetupMs = profile ? performance.now() - romSetupStart : null;
 		if (options.saveData) {
@@ -385,6 +490,9 @@ function runHeadlessRom(options) {
 		if (options.state) {
 			gba.defrost(options.state);
 			restoreRendererState(gba.video.renderPath, options.rendererState);
+		}
+		if (options.captureAudio) {
+			audioCapture = installHeadlessAudioCapture(gba);
 		}
 		if (profile) {
 			const originalStep = gba.step;
@@ -435,6 +543,9 @@ function runHeadlessRom(options) {
 			};
 		}
 		for (let frame = 0; frame < totalFrames; ++frame) {
+			if (audioCapture) {
+				audioCapture.setFrame(frame);
+			}
 			if (schedule.has(frame)) {
 				setStandardPadButtons(gamepad, schedule.get(frame));
 				gba.keypad.pollGamepads();
@@ -446,6 +557,9 @@ function runHeadlessRom(options) {
 			const frameStartMs = profile ? performance.now() : 0;
 			const frameStartCpuUsage = profile ? process.cpuUsage() : null;
 			gba.advanceFrame();
+			if (audioCapture) {
+				audioCapture.drain();
+			}
 			if (profile && frame >= warmupFrames) {
 				const frameMs = performance.now() - frameStartMs;
 				const frameCpuUsage = process.cpuUsage(frameStartCpuUsage);
@@ -466,7 +580,7 @@ function runHeadlessRom(options) {
 				);
 			}
 		}
-		const saveView = gba.getSavedataView();
+		const saveView = gba.getSavedataExportView();
 		const result = {
 			framebuffer: toBgr555(gba.video.renderPath.pixelData),
 			saveData: saveView
@@ -482,6 +596,12 @@ function runHeadlessRom(options) {
 			cycles: gba.cpu.cycles,
 			renderPath: "software"
 		};
+		if (audioCapture) {
+			const capturedAudio = audioCapture.finish();
+			result.audio = capturedAudio.metadata;
+			result.audioPcm = capturedAudio.pcm;
+			audioCapture = null;
+		}
 		if (profileData) {
 			result.profile = {
 				warmupFrames: warmupFrames,
@@ -508,6 +628,9 @@ function runHeadlessRom(options) {
 		}
 		return result;
 	} finally {
+		if (audioCapture) {
+			audioCapture.cleanup();
+		}
 		if (restoreScanline) {
 			restoreScanline();
 		}
@@ -524,6 +647,13 @@ function parseArguments(argv) {
 		const name = argv[index];
 		if (name === "--help" || name === "-h") {
 			return { help: true };
+		}
+		if (name === "--direct-boot") {
+			if (options.directBoot) {
+				throw new Error("Option supplied more than once: " + name);
+			}
+			options.directBoot = true;
+			continue;
 		}
 		if (!/^--(?:rom|frames|output|inputs|bios|save-input|save-output|state-input|state-output)$/.test(name)) {
 			throw new Error("Unknown option: " + name);
@@ -550,8 +680,9 @@ function parseArguments(argv) {
 
 function printUsage() {
 	process.stdout.write(
-		"Usage: node scripts/headless-runner.js --rom FILE --frames N --output FILE [--inputs JSON] [--bios FILE]\n" +
-		"Optional: --save-input FILE loads a raw battery save; --save-output FILE exports it.\n" +
+		"Usage: node scripts/headless-runner.js --rom FILE --frames N --output FILE [--inputs JSON] [--bios FILE] [--direct-boot]\n" +
+		"Optional: --save-input FILE loads a cartridge .sav; --save-output FILE exports it (RTC footer included when present).\n" +
+		"The default BIOS is emibios; --direct-boot skips BIOS startup for synthetic test ROMs.\n" +
 		"Use --state-output FILE and --state-input FILE for same-ROM, same-Node headless checkpoints.\n" +
 		"Framebuffer output is raw BGR555 little-endian bytes (240x160 pixels).\n" +
 		"Input JSON: [{\"frame\":0,\"buttons\":[\"DOWN\",\"START\"]}] (0-based frames).\n"
@@ -582,6 +713,7 @@ async function main() {
 				frames: options.frames,
 				inputSchedule: schedule,
 				bios: options.bios ? fs.readFileSync(options.bios) : undefined,
+				directBoot: options.directBoot === true,
 				saveData: options.saveInput ? fs.readFileSync(options.saveInput) : undefined,
 				state: validatedCheckpoint ? validatedCheckpoint.state : undefined,
 				rendererState: validatedCheckpoint

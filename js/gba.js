@@ -13,8 +13,12 @@ class GameBoyAdvance {
 		this.rom = null;
 		this.saveRomIdentity = null;
 		this.saveRomIdentityReady = null;
+		this.saveStorageBaseline = null;
+		this.hasSaveStorageBaseline = false;
 		this.savedataSource = null;
 		this.savedataReady = Promise.resolve(false);
+		this.savedataRestoreFailure = null;
+		this.pendingAutoSavedata = null;
 
 		this.cpu = new ARMCore();
 		this.mmu = new GameBoyAdvanceMMU();
@@ -65,6 +69,7 @@ class GameBoyAdvance {
 		this.seenSave = false;
 		this.savedataRetryFrames = 0;
 		this.savedataStoreFailed = false;
+		this.savedataStoreConflict = false;
 		this.lastSavedataResetBlocked = false;
 		this.lastVblank = 0;
 
@@ -151,6 +156,13 @@ class GameBoyAdvance {
 		this.mmu.loadBios(bios, real);
 	}
 	setRom(rom) {
+		if (
+			this.mmu &&
+			typeof this.mmu.isValidRom == "function" &&
+			!this.mmu.isValidRom(rom)
+		) {
+			return false;
+		}
 		if (!this.reset()) {
 			return false;
 		}
@@ -159,6 +171,7 @@ class GameBoyAdvance {
 		if (!this.rom) {
 			return false;
 		}
+		this.savedataRestoreFailure = null;
 		var savedataResult = this.retrieveSavedata();
 		this.savedataReady =
 			savedataResult && typeof savedataResult.then == "function"
@@ -169,20 +182,102 @@ class GameBoyAdvance {
 	hasRom() {
 		return !!this.rom;
 	}
-	loadRomFromFile(romFile, callback) {
-		var self = this;
+	loadRomFromBuffer(romBuffer, callback) {
 		var completed = false;
-		var finish = function (result) {
+		var finish = function (result, error) {
 			if (completed) {
 				return;
 			}
 			completed = true;
 			if (callback) {
-				callback(result);
+				if (error) {
+					callback(result, error);
+				} else {
+					callback(result);
+				}
+			}
+		};
+		if (!romBuffer) {
+			finish(false);
+			return;
+		}
+		var maximumRomSize = this.mmu && this.mmu.MAX_ROM_SIZE;
+		if (
+			typeof romBuffer.byteLength === "number" &&
+			Number.isFinite(romBuffer.byteLength) &&
+			Number.isFinite(maximumRomSize) &&
+			romBuffer.byteLength > maximumRomSize
+		) {
+			var sizeError = new RangeError(
+				"GBA ROM exceeds the 32 MiB cartridge limit"
+			);
+			sizeError.code = "GBA_ROM_TOO_LARGE";
+			finish(false, sizeError);
+			return;
+		}
+		var loaded;
+		try {
+			loaded = this.setRom(romBuffer);
+		} catch (error) {
+			if (typeof this.WARN == "function") {
+				this.WARN("Could not load ROM: " + error);
+			}
+			finish(false);
+			return;
+		}
+		if (!loaded) {
+			finish(false);
+			return;
+		}
+		var savedataReady = this.savedataReady;
+		if (!savedataReady || typeof savedataReady.then != "function") {
+			finish(true);
+			return;
+		}
+		var self = this;
+		Promise.resolve(savedataReady).then(
+			function () { finish(true); },
+			function (error) {
+				self.markSavedataRestoreFailure(error);
+				if (typeof self.WARN == "function") {
+					self.WARN("Could not restore the battery save: " + error);
+				}
+				finish(true);
+			}
+		);
+	}
+	loadRomFromFile(romFile, callback) {
+		var self = this;
+		var completed = false;
+		var finish = function (result, error) {
+			if (completed) {
+				return;
+			}
+			completed = true;
+			if (callback) {
+				if (error) {
+					callback(result, error);
+				} else {
+					callback(result);
+				}
 			}
 		};
 		if (!romFile) {
 			finish(false);
+			return;
+		}
+		var maximumRomSize = this.mmu && this.mmu.MAX_ROM_SIZE;
+		if (
+			typeof romFile.size === "number" &&
+			Number.isFinite(romFile.size) &&
+			Number.isFinite(maximumRomSize) &&
+			romFile.size > maximumRomSize
+		) {
+			var sizeError = new RangeError(
+				"GBA ROM exceeds the 32 MiB cartridge limit"
+			);
+			sizeError.code = "GBA_ROM_TOO_LARGE";
+			finish(false, sizeError);
 			return;
 		}
 		var reader;
@@ -193,20 +288,10 @@ class GameBoyAdvance {
 			return;
 		}
 		reader.onload = function (e) {
-			var loaded = self.setRom(e.target.result);
-			if (!loaded) {
-				finish(false);
+			if (completed) {
 				return;
 			}
-			var savedataReady = self.savedataReady;
-			if (!savedataReady || typeof savedataReady.then != "function") {
-				finish(true);
-				return;
-			}
-			Promise.resolve(savedataReady).then(
-				function () { finish(true); },
-				function () { finish(true); }
-			);
+			self.loadRomFromBuffer(e.target.result, finish);
 		};
 		reader.onerror = function () {
 			finish(false);
@@ -238,6 +323,8 @@ class GameBoyAdvance {
 		}
 		this.saveRomIdentity = null;
 		this.saveRomIdentityReady = null;
+		this.saveStorageBaseline = null;
+		this.hasSaveStorageBaseline = false;
 		this.savedataSource = null;
 		this.savedataReady = Promise.resolve(false);
 
@@ -339,6 +426,7 @@ class GameBoyAdvance {
 		}
 		this.seenSave = false;
 		this.savedataRetryFrames = 0;
+		this.savedataStoreConflict = false;
 		if (
 			this.savedataStoreFailed &&
 			typeof this.onSavedataStoreRecovered == "function"
@@ -491,56 +579,224 @@ class GameBoyAdvance {
 		queueFrame(runFunc);
 	}
 	setSavedata(data) {
-		this.mmu.loadSavedata(data);
+		var saveData = data;
+		var input = Object.prototype.toString.call(data) == "[object ArrayBuffer]"
+			? new Uint8Array(data)
+			: ArrayBuffer.isView(data)
+				? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+				: null;
+		if (
+			input &&
+			this.mmu &&
+			!this.mmu.save &&
+			this.mmu.cart &&
+			this.mmu.cart.autoDetectSaveType &&
+			!this.mmu.detectCartridgeSaveTypeFromSize(input.byteLength)
+		) {
+			throw new Error(
+				"Cannot identify the cartridge save type from this .sav file size"
+			);
+		}
+		var rtcMetadata = null;
+		var rtc = this.getCartridgeRTC();
+		var save = this.mmu && this.mmu.save;
+		var rawSize = save
+			? save instanceof EEPROMSavedata
+				? save.exportSize
+				: save.buffer.byteLength
+			: 0;
+		if (
+			!Number.isInteger(rawSize) ||
+			rawSize <= 0 ||
+			(save && rawSize > save.buffer.byteLength)
+		) {
+			rawSize = save && save.buffer ? save.buffer.byteLength : 0;
+		}
+		var trailerOffset = -1;
+		if (input && rtc && rawSize > 0 && input.byteLength == rawSize + 16) {
+			trailerOffset = rawSize;
+		} else if (
+			input &&
+			rtc &&
+			save instanceof EEPROMSavedata &&
+			input.byteLength == 0x210 &&
+			(save.realSize == 0 || save.realSize == 0x200)
+		) {
+			trailerOffset = 0x200;
+		}
+		if (trailerOffset >= 0) {
+			rtcMetadata = rtc.decodeBatteryTrailer(
+				input.subarray(trailerOffset, trailerOffset + 16)
+			);
+			// Keep the established small-EEPROM and padding rules in MMU while
+			// preventing the optional RTC trailer from being mistaken for ROM data.
+			saveData = input.subarray(0, trailerOffset);
+		}
+		this.mmu.loadSavedata(saveData);
+		if (rtcMetadata) {
+			rtc.loadBatteryTrailer(input.subarray(trailerOffset, trailerOffset + 16));
+		} else if (trailerOffset >= 0 && typeof this.WARN == "function") {
+			this.WARN("Ignoring invalid RTC metadata in savedata file");
+		}
+		// Explicit imports are intentional replacements. Advance the conflict
+		// baseline only after the complete file has been validated and applied;
+		// a rejected import must keep protecting the existing local save.
+		this.saveStorageBaseline = null;
+		this.hasSaveStorageBaseline = false;
+		this.savedataStoreConflict = false;
+		this.clearSavedataRestoreFailure();
 	}
-	loadSavedataFromFile(saveFile) {
+	onCartridgeSavedataDetected(saveType) {
+		var pending = this.pendingAutoSavedata;
+		if (pending) {
+			this.pendingAutoSavedata = null;
+			try {
+				this.setSavedata(pending.data);
+				this.saveStorageBaseline = pending.baseline
+					? new Uint8Array(pending.baseline)
+					: new Uint8Array(pending.data);
+				this.hasSaveStorageBaseline = true;
+				this.savedataSource = pending.legacy ? "legacy" : "rom";
+			} catch (error) {
+				this.pendingAutoSavedata = pending;
+				this.markSavedataRestoreFailure(
+					error,
+					this.mmu && this.mmu.cart,
+					this.saveRomIdentity,
+					pending.legacy
+				);
+				this.WARN("Could not restore the detected cartridge save: " + error);
+			}
+		}
+		if (typeof this.onSavedataTypeChanged == "function") {
+			try {
+				this.onSavedataTypeChanged(saveType);
+			} catch (error) {
+				// A frontend refresh must not interrupt a cartridge bus access.
+			}
+		}
+	}
+	getCartridgeRTC() {
+		var mmu = this.mmu;
+		if (!mmu || !mmu.cart || !mmu.cart.hasGPIO || !mmu.memory) {
+			return null;
+		}
+		var cartView = mmu.memory[mmu.REGION_CART0];
+		if (!cartView) {
+			return null;
+		}
+		if (cartView.gpio === undefined && typeof mmu.allocGPIO == "function") {
+			cartView.gpio = mmu.allocGPIO(cartView);
+		}
+		var device = cartView.gpio && cartView.gpio.device;
+		var rtc = device && device.stateType == "rtc"
+			? device
+			: device && device.rtc && device.rtc.stateType == "rtc"
+				? device.rtc
+				: null;
+		return rtc &&
+			typeof rtc.getBatteryTrailer == "function" &&
+			typeof rtc.decodeBatteryTrailer == "function" &&
+			typeof rtc.loadBatteryTrailer == "function"
+			? rtc
+			: null;
+	}
+	clearSavedataRestoreFailure() {
+		this.savedataRestoreFailure = null;
+	}
+	markSavedataRestoreFailure(error, cart, identity, legacy, unknownFailure) {
+		var message = error && error.message ? error.message : String(error || "");
+		var storageUnavailable = /Browser storage .* is unavailable/i.test(message);
+		var unknown = !!(
+			unknownFailure ||
+			(error && error.saveUnknown) ||
+			storageUnavailable
+		);
+		this.savedataRestoreFailure = {
+			code: error && error.saveCode !== undefined
+				? error.saveCode
+				: cart && typeof cart.code == "string"
+					? cart.code.replace(/[^a-zA-Z0-9_-]/g, "_")
+					: "",
+			identity: !unknown && error && error.saveIdentity !== undefined
+				? error.saveIdentity
+				: !unknown && identity
+					? identity
+					: null,
+			legacy: !unknown && error && error.saveLegacy !== undefined
+				? error.saveLegacy === true
+				: !unknown && legacy === true,
+			unknown: unknown,
+			reason: storageUnavailable ? "storage" : unknown ? "unknown" : "unreadable",
+			message: message
+		};
+		return this.savedataRestoreFailure;
+	}
+	loadSavedataFromFile(saveFile, onFailure) {
 		var self = this;
 		var targetMMU = this.mmu;
 		var targetCart = targetMMU && targetMMU.cart;
 		return new Promise(function (resolve) {
+			var fail = function (message, error) {
+				var failure = error instanceof Error ? error : new Error(message);
+				self.WARN(message + (error ? ": " + error : ""));
+				if (typeof onFailure == "function") {
+					try {
+						onFailure(failure);
+					} catch (callbackError) {
+						self.WARN("Savedata failure callback failed: " + callbackError);
+					}
+				}
+				resolve(false);
+			};
 			var reader;
 			try {
 				reader = new FileReader();
 			} catch (error) {
-				self.WARN("Could not read savedata file: " + error);
-				resolve(false);
+				fail("Could not read savedata file", error);
 				return;
 			}
-			reader.onload = function (e) {
-				Promise.resolve(self.savedataReady).then(function () {
+		reader.onload = function (e) {
+			Promise.resolve(self.savedataReady).then(function () {
 					if (
 						targetMMU &&
 						(self.mmu !== targetMMU || self.mmu.cart !== targetCart)
 					) {
-						self.WARN("Could not load savedata: the cartridge changed while reading");
-						resolve(false);
+						fail("Could not load savedata: the cartridge changed while reading");
 						return;
 					}
 					try {
+						if (
+							targetMMU &&
+							targetMMU.cart &&
+							targetMMU.cart.autoDetectSaveType &&
+							!targetMMU.detectCartridgeSaveTypeFromSize(
+								e.target.result.byteLength
+							)
+						) {
+							throw new Error(
+								"存档大小无法自动识别卡带类型，请选择 512 B、8 KiB、32 KiB、64 KiB 或 128 KiB 存档。"
+							);
+						}
 						self.setSavedata(e.target.result);
 						resolve(true);
 					} catch (error) {
-						self.WARN("Could not load savedata! " + error);
-						resolve(false);
+						fail("Could not load savedata", error);
 					}
 				}, function (error) {
-					self.WARN("Could not load savedata! " + error);
-					resolve(false);
+					fail("Could not load savedata", error);
 				});
 			};
 			reader.onerror = function () {
-				self.WARN("Could not read savedata file");
-				resolve(false);
+				fail("Could not read savedata file");
 			};
 			reader.onabort = function () {
-				self.WARN("Savedata file read was cancelled");
-				resolve(false);
+				fail("Savedata file read was cancelled");
 			};
 			try {
 				reader.readAsArrayBuffer(saveFile);
 			} catch (error) {
-				self.WARN("Could not read savedata file: " + error);
-				resolve(false);
+				fail("Could not read savedata file", error);
 			}
 		});
 	}
@@ -605,8 +861,26 @@ class GameBoyAdvance {
 		}
 		return new DataView(save.buffer, 0, size);
 	}
-	downloadSavedata() {
+	getSavedataExportView() {
 		var saveView = this.getSavedataView();
+		if (!saveView) {
+			return null;
+		}
+		var rtc = this.getCartridgeRTC();
+		if (!rtc) {
+			return saveView;
+		}
+		var trailer = rtc.getBatteryTrailer();
+		var bytes = new Uint8Array(saveView.byteLength + trailer.byteLength);
+		bytes.set(
+			new Uint8Array(saveView.buffer, saveView.byteOffset, saveView.byteLength),
+			0
+		);
+		bytes.set(trailer, saveView.byteLength);
+		return new DataView(bytes.buffer);
+	}
+	downloadSavedata() {
+		var saveView = this.getSavedataExportView();
 		if (!saveView) {
 			this.WARN("No save data available");
 			return false;
@@ -693,8 +967,11 @@ class GameBoyAdvance {
 		if (!sram || !cart) {
 			return false;
 		}
+		if (this.savedataRestoreFailure) {
+			return false;
+		}
 		try {
-			var saveView = this.getSavedataView();
+			var saveView = this.getSavedataExportView();
 			var saveBytes = new Uint8Array(
 				new Uint8Array(
 					saveView.buffer,
@@ -715,7 +992,18 @@ class GameBoyAdvance {
 			};
 			if (storage && typeof storage.writeForRom == "function") {
 				if (this.saveRomIdentity) {
-					storage.writeForRom(cart.code, this.saveRomIdentity, saveBytes);
+					if (this.hasSaveStorageBaseline) {
+						storage.writeForRom(
+							cart.code,
+							this.saveRomIdentity,
+							saveBytes,
+							this.saveStorageBaseline
+						);
+					} else {
+						storage.writeForRom(cart.code, this.saveRomIdentity, saveBytes);
+					}
+					this.saveStorageBaseline = new Uint8Array(saveBytes);
+					this.hasSaveStorageBaseline = true;
 					this.savedataSource = "rom";
 					notifyStored(this.saveRomIdentity);
 				} else if (this.saveRomIdentityReady) {
@@ -738,12 +1026,16 @@ class GameBoyAdvance {
 			}
 			return true;
 		} catch (e) {
+			this.savedataStoreConflict = !!(e && e.code === "GBA_SAVE_CONFLICT");
 			this.WARN("Could not store savedata! " + e);
 			return false;
 		}
 	}
 	retrieveSavedata() {
 		var cart = this.mmu && this.mmu.cart;
+		this.saveStorageBaseline = null;
+		this.hasSaveStorageBaseline = false;
+		this.pendingAutoSavedata = null;
 		var stateSlots = typeof GameBoyAdvanceStateSlots != "undefined"
 			? GameBoyAdvanceStateSlots
 			: null;
@@ -766,6 +1058,9 @@ class GameBoyAdvance {
 					return identity;
 				},
 				function (error) {
+					if (self.mmu === targetMMU && targetMMU.cart === cart) {
+						self.markSavedataRestoreFailure(error, cart, null, false, true);
+					}
 					self.WARN("Could not identify ROM for battery save storage! " + error);
 					return null;
 				}
@@ -778,12 +1073,34 @@ class GameBoyAdvance {
 				try {
 					var match = self.savedataStorage.readForRom(cart.code, identity);
 					if (!match || !match.data) {
+						self.saveStorageBaseline = null;
+						self.hasSaveStorageBaseline = true;
 						return false;
 					}
+					if (
+						!self.mmu.save &&
+						cart.autoDetectSaveType &&
+						!self.mmu.detectCartridgeSaveTypeFromSize(
+							match.data.byteLength
+						)
+					) {
+						self.pendingAutoSavedata = {
+							data: new Uint8Array(match.data),
+							baseline: new Uint8Array(match.data),
+							legacy: match.legacy === true
+						};
+						self.saveStorageBaseline = new Uint8Array(match.data);
+						self.hasSaveStorageBaseline = true;
+						self.savedataSource = match.legacy ? "legacy" : "rom";
+						return true;
+					}
 					self.setSavedata(match.data);
+					self.saveStorageBaseline = new Uint8Array(match.data);
+					self.hasSaveStorageBaseline = true;
 					self.savedataSource = match.legacy ? "legacy" : "rom";
 					return true;
 				} catch (error) {
+					self.markSavedataRestoreFailure(error, cart, identity, false);
 					self.WARN("Could not retrieve savedata! " + error);
 					return false;
 				}
@@ -801,15 +1118,29 @@ class GameBoyAdvance {
 				data = storage[this.SYS_ID + "." + cart.code];
 			}
 			if (data) {
-				if (typeof data == "string") {
-					this.decodeSavedata(data);
+				var bytes = typeof data == "string"
+					? new Uint8Array(this.decodeBase64(data))
+					: ArrayBuffer.isView(data)
+						? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+						: new Uint8Array(data);
+				if (
+					!this.mmu.save &&
+					cart.autoDetectSaveType &&
+					!this.mmu.detectCartridgeSaveTypeFromSize(bytes.byteLength)
+				) {
+					this.pendingAutoSavedata = {
+						data: new Uint8Array(bytes),
+						baseline: new Uint8Array(bytes),
+						legacy: true
+					};
 				} else {
-					this.setSavedata(data);
+					this.setSavedata(bytes);
 				}
 				this.savedataSource = "legacy";
 				return true;
 			}
 		} catch (e) {
+			this.markSavedataRestoreFailure(e, cart, null, true);
 			this.WARN("Could not retrieve savedata! " + e);
 		}
 		return false;
@@ -878,6 +1209,9 @@ class GameBoyAdvance {
 				}
 			}
 			throw error;
+		}
+		if (validatedMmuState && validatedMmuState.hasSavedataSnapshot) {
+			this.clearSavedataRestoreFailure();
 		}
 		return true;
 	}

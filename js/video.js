@@ -1,14 +1,21 @@
 class GameBoyAdvanceVideo {
 	constructor() {
-		try {
-			this.renderPath = new GameBoyAdvanceRenderProxy();
-		} catch {
-			if (typeof console !== "undefined" && typeof console.warn === "function") {
-				console.warn(
-					"Web Worker renderer unavailable; using software rendering."
-				);
-			}
+		var forceSoftwareRenderer =
+			typeof globalThis !== "undefined" &&
+			globalThis.GBA_FORCE_SOFTWARE_RENDERER === true;
+		if (forceSoftwareRenderer) {
 			this.renderPath = new GameBoyAdvanceSoftwareRenderer();
+		} else {
+			try {
+				this.renderPath = new GameBoyAdvanceRenderProxy();
+			} catch {
+				if (typeof console !== "undefined" && typeof console.warn === "function") {
+					console.warn(
+						"Web Worker renderer unavailable; using software rendering."
+					);
+				}
+				this.renderPath = new GameBoyAdvanceSoftwareRenderer();
+			}
 		}
 		if (this.renderPath.worker) {
 			this.renderPath.onWorkerError = (error) =>

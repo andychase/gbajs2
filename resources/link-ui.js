@@ -51,6 +51,10 @@
 	}
 
 	function connect() {
+		if (root.gbajs2StateRestoreInProgress) {
+			update("状态恢复完成后再连接本机多人。", activeLink);
+			return Promise.resolve(null);
+		}
 		if (activeLink && activeLink.connected && !activeLink.disconnected) {
 			return Promise.resolve(activeLink);
 		}

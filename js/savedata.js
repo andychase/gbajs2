@@ -282,6 +282,7 @@ class EEPROMSavedata extends MemoryView {
 	constructor(size, mmu) {
 		super(new ArrayBuffer(size), 0);
 		new Uint8Array(this.buffer).fill(0xff);
+		this.mmu = mmu || null;
 
 		this.writeAddress = 0;
 		this.readBitsRemaining = 0;
@@ -296,6 +297,9 @@ class EEPROMSavedata extends MemoryView {
 		// file length separate from the protocol size detected on first access.
 		this.exportSize = size;
 		this.writePending = false;
+		this.SETTLE_CYCLES = 115000;
+		this.busyUntil = 0;
+		this.lastObservedCycle = null;
 
 		this.dma = mmu.core.irq.dma[3];
 
@@ -317,15 +321,19 @@ class EEPROMSavedata extends MemoryView {
 		return this.loadU16(offset);
 	}
 	loadU16(offset) {
-		if (this.command != this.COMMAND_READ || !this.dma.enable) {
+		if (this.command != this.COMMAND_READ) {
+			return this.isEEPROMBusy() ? 0 : 1;
+		}
+		if (!this.dma.enable) {
 			return 1;
 		}
 		--this.readBitsRemaining;
 		if (this.readBitsRemaining < 64) {
 			var step = 63 - this.readBitsRemaining;
-			var data =
-				this.view.getUint8((this.readAddress + step) >> 3, false) >>
-				(0x7 - (step & 0x7));
+			var address = (this.readAddress + step) >> 3;
+			var data = address < this.buffer.byteLength
+				? this.view.getUint8(address, false) >> (0x7 - (step & 0x7))
+				: 1;
 			if (!this.readBitsRemaining) {
 				this.command = this.COMMAND_NULL;
 			}
@@ -354,6 +362,12 @@ class EEPROMSavedata extends MemoryView {
 				if (this.command == this.COMMAND_WRITE) {
 					if (!this.realSize) {
 						var bits = this.dma.count - 67;
+						if (bits != 6 && bits != 10) {
+							// EEPROM cartridges expose 512-byte or 8 KiB geometry.
+							// Keep malformed or nonstandard DMA lengths bounded to the
+							// largest supported chip instead of overflowing save storage.
+							bits = 10;
+						}
 						this.realSize = 8 << bits;
 						this.addressBits = bits;
 						this.exportSize = this.realSize;
@@ -363,6 +377,9 @@ class EEPROMSavedata extends MemoryView {
 				} else {
 					if (!this.realSize) {
 						var bits = this.dma.count - 3;
+						if (bits != 6 && bits != 10) {
+							bits = 10;
+						}
 						this.realSize = 8 << bits;
 						this.addressBits = bits;
 						this.exportSize = this.realSize;
@@ -381,12 +398,16 @@ class EEPROMSavedata extends MemoryView {
 					this.command = this.COMMAND_NULL;
 					this.writePending = true;
 				} else {
-					var current = this.view.getUint8(this.writeAddress >> 3);
-					current &= ~(1 << (0x7 - (this.writeAddress & 0x7)));
-					current |=
-						(value & 0x1) << (0x7 - (this.writeAddress & 0x7));
-					this.view.setUint8(this.writeAddress >> 3, current);
-					++this.writeAddress;
+					var address = this.writeAddress >> 3;
+					if (address < this.buffer.byteLength) {
+						var current = this.view.getUint8(address);
+						current &= ~(1 << (0x7 - (this.writeAddress & 0x7)));
+						current |=
+							(value & 0x1) << (0x7 - (this.writeAddress & 0x7));
+						this.view.setUint8(address, current);
+						++this.writeAddress;
+						this.beginEEPROMBusy();
+					}
 				}
 				break;
 			case this.COMMAND_READ_PENDING:
@@ -407,6 +428,63 @@ class EEPROMSavedata extends MemoryView {
 		this.store16(offset, value & 0xffff);
 		this.store16(offset + 2, value >>> 16);
 	}
+	getCurrentCycle() {
+		var cycles = this.mmu && this.mmu.cpu && this.mmu.cpu.cycles;
+		return typeof cycles == "number" && Number.isFinite(cycles)
+			? cycles
+			: null;
+	}
+	clearEEPROMBusy() {
+		this.busyUntil = 0;
+		this.lastObservedCycle = null;
+	}
+	beginEEPROMBusy() {
+		var cycles = this.getCurrentCycle();
+		if (cycles === null) {
+			this.clearEEPROMBusy();
+			return;
+		}
+		this.busyUntil = cycles + this.SETTLE_CYCLES;
+		this.lastObservedCycle = cycles;
+	}
+	isEEPROMBusy() {
+		if (!this.busyUntil) {
+			return false;
+		}
+		var cycles = this.getCurrentCycle();
+		if (cycles === null) {
+			return false;
+		}
+		if (
+			this.lastObservedCycle !== null &&
+			cycles < this.lastObservedCycle
+		) {
+			// A state restore can move the CPU clock backward; discard stale busy time.
+			this.clearEEPROMBusy();
+			return false;
+		}
+		this.lastObservedCycle = cycles;
+		if (cycles >= this.busyUntil) {
+			this.clearEEPROMBusy();
+			return false;
+		}
+		return true;
+	}
+	getEEPROMBusyRemaining() {
+		if (!this.isEEPROMBusy()) {
+			return 0;
+		}
+		return this.busyUntil - this.getCurrentCycle();
+	}
+	restoreEEPROMBusy(remaining) {
+		var cycles = this.getCurrentCycle();
+		if (!remaining || cycles === null) {
+			this.clearEEPROMBusy();
+			return;
+		}
+		this.busyUntil = cycles + remaining;
+		this.lastObservedCycle = cycles;
+	}
 	replaceData(memory) {
 		MemoryView.prototype.replaceData.call(this, memory, 0);
 		// A save may be imported while the cartridge is paused partway through
@@ -417,5 +495,6 @@ class EEPROMSavedata extends MemoryView {
 		this.readAddress = 0;
 		this.command = this.COMMAND_NULL;
 		this.commandBitsRemaining = 0;
+		this.clearEEPROMBusy();
 	}
 }

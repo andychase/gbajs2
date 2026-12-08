@@ -97,10 +97,14 @@ class GameBoyAdvanceAudioProcessor extends AudioWorkletProcessor {
 			return true;
 		}
 		var left = output[0];
-		var right = output[1] || left;
+		var right = output[1];
+		var monoOutput = !right;
+		if (monoOutput) {
+			right = left;
+		}
 		if (!this.enabled) {
 			left.fill(0);
-			if (right !== left) {
+			if (!monoOutput) {
 				right.fill(0);
 			}
 			return true;
@@ -122,15 +126,23 @@ class GameBoyAdvanceAudioProcessor extends AudioWorkletProcessor {
 			var fraction = position - sampleIndex;
 			var leftSample = this.left[currentIndex];
 			var rightSample = this.right[currentIndex];
-			left[i] =
+			var leftSampleOut =
 				leftSample + (this.left[nextIndex] - leftSample) * fraction;
-			right[i] =
+			var rightSampleOut =
 				rightSample + (this.right[nextIndex] - rightSample) * fraction;
+			left[i] = monoOutput
+				? (leftSampleOut + rightSampleOut) * 0.5
+				: leftSampleOut;
+			if (!monoOutput) {
+				right[i] = rightSampleOut;
+			}
 			position += this.ratio;
 		}
 		for (; i < frameCount; ++i) {
 			left[i] = 0;
-			right[i] = 0;
+			if (!monoOutput) {
+				right[i] = 0;
+			}
 		}
 
 		var consumed = Math.min(this.available, position | 0);

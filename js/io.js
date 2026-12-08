@@ -155,11 +155,6 @@ class GameBoyAdvanceIO {
 		this.registers[this.BG3PA >> 1] = this.DEFAULT_BGPA;
 		this.registers[this.BG3PD >> 1] = this.DEFAULT_BGPD;
 		this.registers[this.RCNT >> 1] = this.DEFAULT_RCNT;
-		// An unconnected JoyBus port idles high.
-		this.registers[this.JOY_RECV >> 1] = 0xffff;
-		this.registers[this.JOY_RECV_HI >> 1] = 0xffff;
-		this.registers[this.JOY_TRANS >> 1] = 0xffff;
-		this.registers[this.JOY_TRANS_HI >> 1] = 0xffff;
 	}
 	freeze(forRestore) {
 		return {
@@ -173,6 +168,16 @@ class GameBoyAdvanceIO {
 		// FIFO reset command bits are not persistent hardware state. Older
 		// save states may contain them because earlier writes kept them set.
 		this.registers[this.SOUNDCNT_HI >> 1] &= 0x770f;
+		// Bit 11 selects Game Pak DRQ only on DMA3. Normalize snapshots written
+		// by versions that retained this reserved bit on DMA0-2.
+		for (
+			var dmaControlOffset = this.DMA0CNT_HI;
+			dmaControlOffset < this.DMA3CNT_HI;
+			dmaControlOffset += 12
+		) {
+			this.registers[dmaControlOffset >> 1] &= 0xf7e0;
+		}
+		this.registers[this.DMA3CNT_HI >> 1] &= 0xffe0;
 		// WAITCNT controls MMU timing and is not restored by the register
 		// array alone. Clear unused/type bits and reapply its writable fields.
 		var waitcnt = this.registers[this.WAITCNT >> 1] & 0x5fff;
@@ -371,27 +376,24 @@ class GameBoyAdvanceIO {
 			case this.WIN1H:
 			case this.WIN0V:
 			case this.WIN1V:
+			case this.MOSAIC:
 			case this.BLDY:
 			case this.DMA0SAD_LO:
 			case this.DMA0SAD_HI:
 			case this.DMA0DAD_LO:
 			case this.DMA0DAD_HI:
-			case this.DMA0CNT_LO:
 			case this.DMA1SAD_LO:
 			case this.DMA1SAD_HI:
 			case this.DMA1DAD_LO:
 			case this.DMA1DAD_HI:
-			case this.DMA1CNT_LO:
 			case this.DMA2SAD_LO:
 			case this.DMA2SAD_HI:
 			case this.DMA2DAD_LO:
 			case this.DMA2DAD_HI:
-			case this.DMA2CNT_LO:
 			case this.DMA3SAD_LO:
 			case this.DMA3SAD_HI:
 			case this.DMA3DAD_LO:
 			case this.DMA3DAD_HI:
-			case this.DMA3CNT_LO:
 			case this.FIFO_A_LO:
 			case this.FIFO_A_HI:
 			case this.FIFO_B_LO:
@@ -400,12 +402,6 @@ class GameBoyAdvanceIO {
 					"Read for write-only register: 0x" + offset.toString(16)
 				);
 				return this.core.mmu.badMemory.loadU16(0);
-
-			case this.MOSAIC:
-				this.core.WARN(
-					"Read for write-only register: 0x" + offset.toString(16)
-				);
-				return 0;
 
 			case this.SIOMULTI0:
 			case this.SIOMULTI1:
@@ -419,12 +415,15 @@ class GameBoyAdvanceIO {
 					this.sio.mode == this.sio.SIO_MULTI ||
 					this.sio.mode == this.sio.SIO_UART
 				) {
+					if (this.sio.mode == this.sio.SIO_NORMAL_8) {
+						return this.registers[offset >> 1];
+					}
 					return this.sio.readData8();
 				}
 				this.core.STUB(
 					"Unimplemented SIO register read: 0x" + offset.toString(16)
 				);
-				return 0;
+				return this.registers[offset >> 1];
 			case this.JOYCNT:
 			case this.JOYSTAT:
 			case this.JOY_TRANS:
@@ -446,6 +445,10 @@ class GameBoyAdvanceIO {
 			case 0x07e:
 			case 0x086:
 			case 0x08a:
+			case this.DMA0CNT_LO:
+			case this.DMA1CNT_LO:
+			case this.DMA2CNT_LO:
+			case this.DMA3CNT_LO:
 			case 0x136:
 			case 0x142:
 			case 0x15a:
@@ -468,6 +471,12 @@ class GameBoyAdvanceIO {
 		}
 		if (offset >= this.FIFO_B_LO && offset < this.FIFO_B_LO + 4) {
 			this.audio.appendToFifoB(value, offset - this.FIFO_B_LO, 1);
+			return;
+		}
+		if (offset >= this.WAVE_RAM0_LO && offset < this.WAVE_RAM3_HI + 2) {
+			// Wave RAM byte writes update only the addressed byte. Sending a
+			// merged halfword here can overwrite the neighboring sample byte.
+			this.audio.writeWaveData(offset - this.WAVE_RAM0_LO, value, 1);
 			return;
 		}
 		switch (offset) {
@@ -597,9 +606,11 @@ class GameBoyAdvanceIO {
 				this.video.writeDisplayStat(value);
 				break;
 			case this.BG0CNT:
+				value &= 0xdfff;
 				this.video.renderPath.writeBackgroundControl(0, value);
 				break;
 			case this.BG1CNT:
+				value &= 0xdfff;
 				this.video.renderPath.writeBackgroundControl(1, value);
 				break;
 			case this.BG2CNT:
@@ -855,21 +866,21 @@ class GameBoyAdvanceIO {
 			case this.DMA0CNT_HI:
 				// The DMA registers need to set the values before writing the control, as writing the
 				// control can synchronously trigger a DMA transfer
-				this.registers[offset >> 1] = value & 0xffe0;
+				this.registers[offset >> 1] = value & 0xf7e0;
 				this.cpu.irq.dmaWriteControl(0, value);
 				return;
 			case this.DMA1CNT_LO:
 				this.cpu.irq.dmaSetWordCount(1, value);
 				break;
 			case this.DMA1CNT_HI:
-				this.registers[offset >> 1] = value & 0xffe0;
+				this.registers[offset >> 1] = value & 0xf7e0;
 				this.cpu.irq.dmaWriteControl(1, value);
 				return;
 			case this.DMA2CNT_LO:
 				this.cpu.irq.dmaSetWordCount(2, value);
 				break;
 			case this.DMA2CNT_HI:
-				this.registers[offset >> 1] = value & 0xffe0;
+				this.registers[offset >> 1] = value & 0xf7e0;
 				this.cpu.irq.dmaWriteControl(2, value);
 				return;
 			case this.DMA3CNT_LO:
@@ -930,8 +941,6 @@ class GameBoyAdvanceIO {
 					this.sio.mode != this.sio.SIO_UART
 				) {
 					this.STUB_REG("SIO", offset);
-				} else if (this.sio.mode == this.sio.SIO_NORMAL_8) {
-					value &= 0x00ff;
 				} else if (this.sio.mode == this.sio.SIO_UART) {
 					value &= 0x00ff;
 					this.sio.writeUARTData(value);
@@ -975,10 +984,13 @@ class GameBoyAdvanceIO {
 			case this.JOY_TRANS:
 			case this.JOY_TRANS_HI:
 				this.registers[this.JOYSTAT >> 1] |= 0x0002;
+				if (this.sio.mode != this.sio.SIO_JOYBUS) {
+					return;
+				}
 				break;
 			case this.JOY_RECV:
 			case this.JOY_RECV_HI:
-				break;
+				return;
 
 			// Misc
 			case this.IE:

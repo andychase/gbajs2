@@ -53,6 +53,8 @@ class Serializer {
 	static TAG_UNDEFINED = 8;
 	static TAG_NUMBER = 9;
 	static TYPE = "application/octet-stream";
+	static MAX_STATE_FILE_BYTES = 16 * 1024 * 1024;
+	static MAX_STATE_IMAGE_PIXELS = 4 * 1024 * 1024;
 
 	static pack(value) {
 		var object = new DataView(new ArrayBuffer(4));
@@ -160,6 +162,17 @@ class Serializer {
 	}
 
 	static deserialize(blob, callback) {
+		if (
+			blob &&
+			typeof blob.size === "number" &&
+			blob.size > Serializer.MAX_STATE_FILE_BYTES
+		) {
+			callback(
+				null,
+				new RangeError("Save-state file exceeds the 16 MiB safety limit")
+			);
+			return;
+		}
 		var reader = new FileReader();
 		reader.onload = function (data) {
 			var state;
@@ -308,6 +321,17 @@ class Serializer {
 	}
 
 	static deserializePNG(blob, callback) {
+		if (
+			blob &&
+			typeof blob.size === "number" &&
+			blob.size > Serializer.MAX_STATE_FILE_BYTES
+		) {
+			callback(
+				null,
+				new RangeError("Save-state file exceeds the 16 MiB safety limit")
+			);
+			return;
+		}
 		var reader = new FileReader();
 		reader.onload = function (data) {
 			var image = document.createElement("img");
@@ -318,39 +342,47 @@ class Serializer {
 					if (!width || !height) {
 						throw new Error("Save-state image is empty");
 					}
+					if (
+						!Number.isSafeInteger(width * height) ||
+						width * height > Serializer.MAX_STATE_IMAGE_PIXELS
+					) {
+						throw new RangeError(
+							"Save-state image exceeds the 4 million pixel safety limit"
+						);
+					}
 					var canvas = document.createElement("canvas");
 					canvas.width = width;
 					canvas.height = height;
 					var context = canvas.getContext("2d");
 					context.drawImage(image, 0, 0);
 					var pixels = context.getImageData(0, 0, width, height);
-					var bytes = [];
+					var decodedSize = 0;
+					for (var pixel = 3; pixel < pixels.data.length; pixel += 4) {
+						decodedSize += pixels.data[pixel] ? 1 : 3;
+					}
+					if (decodedSize > Serializer.MAX_STATE_FILE_BYTES) {
+						throw new RangeError(
+							"Decoded save-state exceeds the 16 MiB safety limit"
+						);
+					}
+					var bytes = new Uint8Array(decodedSize);
+					var bytePointer = 0;
 					for (var y = 0; y < height; ++y) {
 						for (var x = 0; x < width; ++x) {
 							var pixel = (x + y * width) * 4;
 							if (!pixels.data[pixel + 3]) {
-								bytes.push(
-									pixels.data[pixel],
-									pixels.data[pixel + 1],
-									pixels.data[pixel + 2]
-								);
+								bytes[bytePointer++] = pixels.data[pixel];
+								bytes[bytePointer++] = pixels.data[pixel + 1];
+								bytes[bytePointer++] = pixels.data[pixel + 2];
 							} else {
-								bytes.push(
+								bytes[bytePointer++] =
 									(pixels.data[pixel] & 7) |
 									((pixels.data[pixel + 1] & 7) << 3) |
-									((pixels.data[pixel + 2] & 7) << 6)
-								);
+									((pixels.data[pixel + 2] & 7) << 6);
 							}
 						}
 					}
-					var newBlob = new Blob(
-						bytes.map(function (byte) {
-							var array = new Uint8Array(1);
-							array[0] = byte;
-							return array;
-						}),
-						{ type: Serializer.TYPE }
-					);
+					var newBlob = new Blob([bytes], { type: Serializer.TYPE });
 					Serializer.deserialize(newBlob, callback);
 				} catch (error) {
 					callback(null, error);

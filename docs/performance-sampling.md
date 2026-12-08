@@ -20,6 +20,12 @@ The DevTools steps below remain useful when automating repeated comparisons.
    throttled browser is a comparison proxy; test on the actual older device as
    well when one is available.
 
+The Worker renderer is selected by default. To compare the same workload with
+the software renderer, reload the page with `?renderer=software` (for example,
+`http://localhost:8080/?renderer=software`), then load the same ROM and state
+slot. The choice is applied before the emulator core is created. Omit the query
+parameter to return to the Worker renderer.
+
 For automated comparisons, the sampler also exposes `window.gbaPerf`. Load it
 from DevTools Console if the debugger panel is not being used:
 
@@ -41,6 +47,11 @@ Then start the capture with `window.gbaPerf.start()`. Run the same scene for
 - `emulationFrameMs`: time spent in one `advanceFrame()` call on the main
   thread. It includes CPU execution, PPU scheduling, audio work, and renderer
   submission, so do not add it to the worker time.
+- `gamepadPollMs` and `gamepadPollCalls`: time and call count for the input
+  layer's Gamepad API polling. The call is nested inside `emulationFrameMs`;
+  use it to estimate polling overhead, not as an additional cost to add to the
+  frame total. The wrapper adds a small measurement cost and does not measure
+  browser-internal device polling.
 - `emulationFrameCpuMs`: Node process CPU time consumed during that headless
   `advanceFrame()` call. Compare it with `emulationFrameMs`: a much larger
   wall-clock value points to host scheduling pauses or other waits, rather
@@ -83,6 +94,87 @@ justify prioritizing a renderer rewrite. It describes this desktop/browser
 combination only; repeat the capture on the intended older device before
 generalizing its performance.
 
+## Browser PPU renderer comparison (2026-12-03)
+
+Loaded the same `jsmolka/ppu/stripes.gba` pass scene in the local Codex
+Chromium-based browser and sampled each renderer for just over 20 seconds.
+The software path advanced 1,211 frames at 59.71 FPS; its `advanceFrame()`
+time was 1.2 ms p50 / 3.1 ms p95, and software rendering was 0.9 ms p50 /
+2.1 ms p95 (4.2 ms maximum). The Worker path advanced 1,210 frames at
+59.70 FPS; all 1,210 posted frames were received, with no skipped frames or
+render delay. Main-thread emulation was 0.4 ms p50 / 1.0 ms p95, Worker drawing
+was 0.4 ms p50 / 1.1 ms p95, and round trip was 0.6 ms p50 / 1.3 ms p95.
+Gamepad polling was 0.1 ms p95 in both runs. The sampler reported no long tasks
+or garbage-collection events, and the browser console had no warnings or
+errors.
+
+Both paths kept real-time speed in this short capture. The PPU test is a small,
+repeatable pass-screen ROM rather than a commercial game or a demanding effect
+scene, and the browser and hardware versions were not captured. These results
+check the browser Worker and fallback paths; they do not replace a longer game
+sample or measurements on the older devices the project intends to support.
+
+## Headless accuracy-ROM baseline (2026-11-29)
+
+On Node.js 22.18.0 / Darwin arm64, `jsmolka-memory` ran with 60 warm-up frames
+and five measured runs of 180 frames each. All 900 measured frames used 280,900
+CPU cycles; each run produced the expected framebuffer hash
+`59ce42abae9825c2d2579c5cd838e47d88be917e37ea36ff162d46fc5d0991e3`. Median
+frame time was 0.744 ms (p95 0.875 ms). The emulation step outside the software
+renderer was 0.387 ms p50 / 0.463 ms p95, and software rendering was 0.345 ms
+p50 / 0.398 ms p95. The ROM is a synthetic accuracy test with a stable pass
+screen, so this is a reproducible smoke baseline rather than a commercial-game
+performance claim or a browser measurement.
+
+On 2026-12-03, the same Node.js 22.18.0 / Darwin arm64 setup completed another
+five-repeat sample. All 900 measured frames used 280,900 CPU cycles and produced
+the same framebuffer hash. Frame time measured 0.719 ms p50 / 0.780 ms p95;
+software rendering measured 0.335 ms p50 / 0.360 ms p95, and emulation outside
+rendering measured 0.374 ms p50 / 0.416 ms p95. This is an independent repeat,
+not an A/B comparison or evidence of a code speedup.
+
+A third repeat on 2026-12-03 produced the same framebuffer hash and cycle count
+across all five runs. Frame time measured 0.740 ms p50 / 0.787 ms p95; software
+rendering measured 0.344 ms p50 / 0.365 ms p95, and emulation outside rendering
+measured 0.386 ms p50 / 0.422 ms p95. The variation from the earlier samples
+is run-to-run noise, not a code comparison.
+
+A fourth repeat on 2026-12-03 again produced the same framebuffer hash and cycle
+count across five runs. Frame time measured 0.765 ms p50 / 0.872 ms p95;
+software rendering measured 0.352 ms p50 / 0.397 ms p95, and emulation outside
+rendering measured 0.395 ms p50 / 0.459 ms p95. This remains consistent with
+the earlier baseline within ordinary run-to-run variation.
+
+## Headless PPU-stripes workload (2026-12-03)
+
+The same 60-frame warm-up and five repeats were run against the
+`jsmolka/ppu/stripes.gba` test ROM for 180 measured frames each. Use:
+
+```sh
+npm run benchmark:emulator -- --rom accuracy/roms/jsmolka/ppu/stripes.gba \
+  --frames 180 --warmup-frames 60 --repeats 5
+```
+
+All 900 frames used 280,900 CPU cycles and produced the pinned framebuffer hash
+`4600c4f2749300b40f34dea969165d4d08d652543620076fb5cae249426f238d` on Node.js
+22.18.0 / Darwin arm64. Frame time was 0.700 ms p50 / 0.754 ms p95; software
+rendering was 0.311 ms p50 / 0.332 ms p95, and emulation outside rendering was
+0.380 ms p50 / 0.415 ms p95. The repeated hash and cycle counts check that the
+timing sample stays on the same test pass. This is still a synthetic pass-screen
+workload, not a commercial game or an older-device measurement.
+
+## Controller profile lookup microbenchmark (2026-12-03)
+
+On Node.js 22.18.0 / Darwin arm64, an alternating A/B comparison ran
+`getGamepadInput()` 100,000 times per sample on an unknown-layout controller
+with a saved profile for all ten GBA buttons. The previous path resolved the
+controller profile inside each binding's enable and lookup checks; the current
+path resolves it once per input poll. Five paired runs measured 639–644 ms
+before and 498–503 ms after, a 21.4–22.3% reduction in this input-only sample.
+Both paths produced the same accumulated input mask (`41,700,000`). This is a
+microbenchmark of the mapped custom-controller path, not a whole-emulator speed
+claim; standard-layout devices take shorter checks in both versions.
+
 ## Repeatable renderer microbenchmark
 
 Run `npm run benchmark:renderer` to compare the packed-pixel backdrop path with
@@ -101,6 +193,24 @@ produced identical RGBA output. Wall-time rankings varied substantially between
 separate runs, so use the paired process CPU results for this CPU-bound path.
 This remains a local backdrop-path measurement, not a whole-game performance
 claim.
+
+A 2026-11-29 run on Node.js 22.18.0 / Darwin arm64 used 50,000 iterations and
+nine alternating repeats. Packed-pixel process CPU time was 37.0% faster at
+the median; paired CPU speedups ranged from 32.6% to 48.2%. The generated
+RGBA outputs matched. This shorter run supports the same path-specific result,
+but is not a substitute for the longer 21-repeat runs or a full-game capture.
+
+A second 2026-11-29 run used 50,000 iterations and 21 alternating repeats.
+The packed path's median process CPU time was 0.000406 ms per scanline versus
+0.000556 ms for the byte-wise path, a 37.1% median reduction. The median of
+paired speedups was 36.2%, with a p05–p95 range of 31.9%–39.8%; RGBA outputs
+matched. This confirms the earlier path-specific result with more repeats,
+but still does not measure a full game or browser rendering.
+
+A shorter 2026-12-03 repeat using the default nine alternating runs measured a
+38.1% median paired CPU speedup for the packed path (p05–p95: 35.4%–39.8%).
+The two paths produced identical output. This confirms the local path-specific
+gain; it is not a whole-game performance claim.
 
 ## Audio scheduler without a host output
 

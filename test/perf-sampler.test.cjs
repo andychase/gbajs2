@@ -40,14 +40,24 @@ test("performance sampler measures both frame-buffer transfers and restores wrap
 			);
 		}
 	};
+	const keypad = {
+		polls: 0,
+		pollGamepads() {
+			++this.polls;
+			clock += 0.25;
+		}
+	};
 	const core = {
 		rom: {},
 		advanceFrame() {
+			this.keypad.pollGamepads();
 			clock += 1;
 		},
+		keypad,
 		video: { renderPath: renderer }
 	};
 	const originalAdvance = core.advanceFrame;
+	const originalGamepadPoll = keypad.pollGamepads;
 	const originalPost = worker.postMessage;
 	const originalOnMessage = worker.onmessage;
 	const fakeWindow = {
@@ -71,6 +81,7 @@ test("performance sampler measures both frame-buffer transfers and restores wrap
 	assert.equal(started.started, true);
 	assert.equal(started.renderPath, "worker");
 	core.advanceFrame();
+	keypad.pollGamepads();
 	renderer.startDraw();
 	renderer.finishDraw();
 	worker.onmessage({
@@ -84,6 +95,9 @@ test("performance sampler measures both frame-buffer transfers and restores wrap
 	const report = fakeWindow.gbaPerf.stop();
 
 	assert.equal(report.advanceCalls, 1);
+	assert.equal(report.gamepadPollCalls, 2);
+	assert.equal(report.samples.gamepadPollMs.count, 2);
+	assert.equal(report.samples.gamepadPollMs.p50Ms, 0.25);
 	assert.equal(report.framesPosted, 1);
 	assert.equal(report.framesReceived, 1);
 	assert.equal(report.frameBuffersReturned, 1);
@@ -97,7 +111,89 @@ test("performance sampler measures both frame-buffer transfers and restores wrap
 	assert.equal(report.samples.scanlineQueues.p50Ms, 2);
 	assert.equal(fakeWindow.gbaPerf.isRunning(), false);
 	assert.equal(core.advanceFrame, originalAdvance);
+	assert.equal(keypad.pollGamepads, originalGamepadPoll);
 	assert.equal(worker.postMessage, originalPost);
 	assert.equal(worker.onmessage, originalOnMessage);
 	assert.equal(intervalCallback, null);
+});
+
+function createSamplerHarness(setProfilingEnabled) {
+	let intervalCallback = null;
+	const worker = {
+		postMessage() {},
+		onmessage() {}
+	};
+	const renderPath = {
+		worker,
+		workerFailed: false,
+		delay: 0,
+		skipFrame: false,
+		setProfilingEnabled,
+		startDraw() {},
+		finishDraw() {}
+	};
+	const core = {
+		rom: {},
+		advanceFrame() {},
+		keypad: { pollGamepads() {} },
+		video: { renderPath }
+	};
+	const originalAdvance = core.advanceFrame;
+	const originalPost = worker.postMessage;
+	const fakeWindow = {
+		performance: { now() { return 10; } },
+		setInterval(callback) {
+			intervalCallback = callback;
+			return 19;
+		},
+		clearInterval(id) {
+			assert.equal(id, 19);
+			intervalCallback = null;
+		}
+	};
+	const context = vm.createContext({ window: fakeWindow, gba: core });
+	vm.runInContext(samplerSource, context);
+	return {
+		core,
+		fakeWindow,
+		originalAdvance,
+		originalPost,
+		get intervalCallback() { return intervalCallback; }
+	};
+}
+
+test("performance sampler rolls back wrappers and timers when startup fails", () => {
+	const profilingStates = [];
+	const harness = createSamplerHarness((enabled) => {
+		profilingStates.push(enabled);
+		if (enabled) {
+			throw new Error("profiling unavailable");
+		}
+	});
+
+	assert.throws(() => harness.fakeWindow.gbaPerf.start(), /profiling unavailable/);
+	assert.deepEqual(profilingStates, [true, false]);
+	assert.equal(harness.fakeWindow.gbaPerf.isRunning(), false);
+	assert.equal(harness.core.advanceFrame, harness.originalAdvance);
+	assert.equal(harness.core.video.renderPath.worker.postMessage, harness.originalPost);
+	assert.equal(harness.intervalCallback, null);
+});
+
+test("performance sampler continues cleanup when renderer shutdown fails", () => {
+	const harness = createSamplerHarness((enabled) => {
+		if (!enabled) {
+			throw new Error("profiling shutdown failed");
+		}
+	});
+
+	harness.fakeWindow.gbaPerf.start();
+	const report = harness.fakeWindow.gbaPerf.stop();
+
+	assert.equal(harness.fakeWindow.gbaPerf.isRunning(), false);
+	assert.deepEqual(Array.from(report.cleanupErrors), [
+		"disable renderer profiling: profiling shutdown failed"
+	]);
+	assert.equal(harness.core.advanceFrame, harness.originalAdvance);
+	assert.equal(harness.core.video.renderPath.worker.postMessage, harness.originalPost);
+	assert.equal(harness.intervalCallback, null);
 });

@@ -190,6 +190,11 @@ h2 {
 	min-width: 0;
 }
 
+#main[inert],
+#memory[inert] {
+	opacity: 0.62;
+}
+
 #display select {
 	width: 100%;
 	padding: 6px 9px;
@@ -230,6 +235,13 @@ h2 {
 	image-rendering: pixelated;
 }
 
+.background-map-status {
+	margin: 8px 0 0;
+	color: #64748b;
+	font-size: 0.875rem;
+	text-align: left;
+}
+
 #controls,
 #saving {
 	display: flex;
@@ -240,9 +252,50 @@ h2 {
 
 #controls h2,
 #saving h2,
+#inputState h2,
 #performanceSampling h2 {
 	width: 100%;
 	margin-bottom: 1px;
+}
+
+#inputState > p {
+	width: 100%;
+	margin-bottom: 2px;
+	color: #aab8ca;
+}
+
+.input-state-keys {
+	display: grid;
+	grid-template-columns: repeat(5, minmax(0, 1fr));
+	gap: 6px;
+	width: 100%;
+}
+
+.input-key {
+	display: inline-flex;
+	min-height: 32px;
+	align-items: center;
+	justify-content: center;
+	padding: 5px 7px;
+	border: 1px solid #39465b;
+	border-radius: 7px;
+	background: #10151e;
+	color: #8796aa;
+	font-size: 12px;
+	font-weight: 600;
+	transition: background-color 80ms ease, border-color 80ms ease, color 80ms ease;
+}
+
+.input-key[data-pressed="true"] {
+	border-color: #43c28c;
+	background: #163d35;
+	color: #c7ffe5;
+}
+
+#input-state-status {
+	margin: 2px 0 0 !important;
+	color: #c3cfdd !important;
+	font-size: 12px;
 }
 
 #performanceSampling > p {
@@ -283,6 +336,44 @@ h2 {
 	display: grid;
 	grid-template-columns: minmax(0, 1fr);
 	gap: 12px;
+}
+
+.instruction-readout {
+	display: grid;
+	grid-template-columns: repeat(3, minmax(0, 1fr));
+	gap: 8px;
+	margin: 0 0 10px;
+}
+
+.instruction-readout div {
+	min-width: 0;
+	padding: 7px 8px;
+	border: 1px solid #293548;
+	border-radius: 6px;
+	background: #10151e;
+}
+
+.instruction-readout .instruction-assembly {
+	grid-column: 1 / -1;
+}
+
+.instruction-readout dt {
+	margin-bottom: 4px;
+	color: #aab8ca;
+	font-size: 12px;
+}
+
+.instruction-readout dd {
+	margin: 0;
+	overflow-wrap: anywhere;
+	font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+	font-variant-numeric: tabular-nums;
+}
+
+#instructionContext > p {
+	margin: 8px 0 0;
+	color: #aab8ca;
+	font-size: 12px;
 }
 
 #gprs {
@@ -337,7 +428,9 @@ h2 {
 	opacity: 0.65;
 }
 
-#breakpointControls {
+#breakpointControls,
+#watchpointControls,
+#memoryWriteControls {
 	display: flex;
 	align-items: center;
 	flex-wrap: wrap;
@@ -345,24 +438,45 @@ h2 {
 }
 
 #breakpointAddress,
-#memoryAddress {
+#watchpointAddress,
+#memoryAddress,
+#memoryWriteAddress,
+#memoryWriteValue {
 	width: 150px;
 	padding: 6px 9px;
 	font: 12px ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 
-#breakpointView {
+#breakpointCondition {
+	width: 220px;
+	padding: 6px 9px;
+	font: 12px ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+#breakpointView,
+#watchpointView {
 	max-height: 160px;
 	margin: 10px 0 0;
 	padding: 0;
 	overflow-y: auto;
 }
 
-#breakpointView li {
+#breakpointView li,
+#watchpointView li {
+	display: flex;
+	align-items: center;
+	gap: 8px;
 	padding: 5px 0;
 	border-bottom: 1px solid #293548;
 	list-style: none;
 	font: 12px ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+#watchpointView li button {
+	margin-left: auto;
+	min-height: 28px;
+	padding: 3px 8px;
+	font-family: inherit;
 }
 
 #memory {
@@ -394,6 +508,17 @@ h2 {
 	align-items: center;
 	gap: 6px;
 	list-style: none;
+}
+
+#memoryWriteHelp,
+#memoryWriteStatus {
+	margin: 8px 0 0;
+	color: #aebdd0;
+	font-size: 12px;
+}
+
+#memoryWriteStatus {
+	color: #c7d7ea;
 }
 
 #memoryControls select {

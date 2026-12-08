@@ -135,8 +135,10 @@ models the control and status registers even without an attached host. gbajs2
 now follows that useful fallback: JOY_RECV reads acknowledge the receive flag,
 JOY_TRANS writes set the transmit flag, JOYCNT uses write-one-to-clear status
 bits, and JOYSTAT keeps its hardware flags separate from the general-purpose
-bits. This is register behavior only; a GameCube/Dolphin connection still
-requires a host transport and protocol driver.
+bits. `sio.sendJoyBusCommand()` now handles the JoyBus reset, poll, receive, and
+transmit commands, including response bytes, register flags, and enabled SIO
+interrupts. This gives a future host adapter a command-level core entry point;
+the browser still has no GameCube/Dolphin network transport.
 
 References: [IodineGBA serial register model](https://github.com/taisel/IodineGBA/blob/master/IodineGBA/core/Serial.js),
 [mGBA JoyBus MMIO behavior](https://sources.debian.org/src/mgba/0.8.4%2Bdfsg-2/src/gba/io.c),

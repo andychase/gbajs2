@@ -57,6 +57,23 @@ function validateManifest(manifest) {
 				!HASH_PATTERN.test(entry.expectedFramebufferSha256))) {
 			throw new TypeError("Test " + entry.id + " has an invalid framebuffer SHA-256");
 		}
+		if (entry.expectedAudioSha256 !== undefined &&
+			(typeof entry.expectedAudioSha256 !== "string" ||
+				!HASH_PATTERN.test(entry.expectedAudioSha256))) {
+			throw new TypeError("Test " + entry.id + " has an invalid audio SHA-256");
+		}
+		if (entry.referenceAudioSha256 !== undefined &&
+			(typeof entry.referenceAudioSha256 !== "string" ||
+				!HASH_PATTERN.test(entry.referenceAudioSha256))) {
+			throw new TypeError("Test " + entry.id + " has an invalid reference audio SHA-256");
+		}
+		if (entry.expectedAudioSampleRates !== undefined &&
+			(!Array.isArray(entry.expectedAudioSampleRates) ||
+				entry.expectedAudioSampleRates.length < 1 ||
+				entry.expectedAudioSampleRates.some((rate) =>
+					![32768, 65536, 131072, 262144].includes(rate)))) {
+			throw new TypeError("Test " + entry.id + " has invalid expected audio sample rates");
+		}
 		if (entry.referenceFramebufferSha256 !== undefined &&
 			(typeof entry.referenceFramebufferSha256 !== "string" ||
 				!HASH_PATTERN.test(entry.referenceFramebufferSha256))) {
@@ -69,6 +86,12 @@ function validateManifest(manifest) {
 		if (entry.inputs !== undefined && !Array.isArray(entry.inputs)) {
 			throw new TypeError("Test " + entry.id + " inputs must be an array");
 		}
+		if (entry.captureAudio !== undefined && typeof entry.captureAudio !== "boolean") {
+			throw new TypeError("Test " + entry.id + " captureAudio must be a boolean");
+		}
+		if (entry.directBoot !== undefined && typeof entry.directBoot !== "boolean") {
+			throw new TypeError("Test " + entry.id + " directBoot must be a boolean");
+		}
 		return {
 			id: entry.id,
 			rom: entry.rom,
@@ -79,6 +102,13 @@ function validateManifest(manifest) {
 			romSha256: entry.romSha256 && entry.romSha256.toLowerCase(),
 			expectedFramebufferSha256:
 				entry.expectedFramebufferSha256 && entry.expectedFramebufferSha256.toLowerCase(),
+			expectedAudioSha256:
+				entry.expectedAudioSha256 && entry.expectedAudioSha256.toLowerCase(),
+			expectedAudioSampleRates: entry.expectedAudioSampleRates,
+			directBoot: entry.directBoot === true,
+			referenceAudioSha256:
+				entry.referenceAudioSha256 && entry.referenceAudioSha256.toLowerCase(),
+			captureAudio: entry.captureAudio === true,
 			referenceFramebufferSha256:
 				entry.referenceFramebufferSha256 && entry.referenceFramebufferSha256.toLowerCase(),
 			reference: typeof entry.reference === "string" ? entry.reference : null
@@ -129,7 +159,11 @@ function runAccuracyMatrix(options) {
 					: undefined,
 				saveData: entry.saveInput
 					? fs.readFileSync(resolveInputPath(entry.saveInput, manifestDirectory))
-					: undefined
+					: undefined,
+				captureAudio: entry.captureAudio || !!entry.expectedAudioSha256 ||
+					!!entry.referenceAudioSha256 ||
+					!!entry.expectedAudioSampleRates,
+				directBoot: entry.directBoot
 			});
 			const framebufferSha256 = sha256(framebuffer.framebuffer);
 			const framebufferPath = path.join(outputDirectory, entry.id + ".bgr555");
@@ -137,6 +171,12 @@ function runAccuracyMatrix(options) {
 			result.framebufferSha256 = framebufferSha256;
 			result.framebuffer = path.basename(framebufferPath);
 			result.cycles = framebuffer.cycles;
+			if (framebuffer.audio) {
+				const audioPath = path.join(outputDirectory, entry.id + ".s16le");
+				fs.writeFileSync(audioPath, framebuffer.audioPcm);
+				result.audio = framebuffer.audio;
+				result.audioPcm = path.basename(audioPath);
+			}
 			if (entry.referenceFramebufferSha256) {
 				result.referenceFramebufferSha256 = entry.referenceFramebufferSha256;
 				result.referenceAgreement =
@@ -154,6 +194,42 @@ function runAccuracyMatrix(options) {
 			} else {
 				result.status = "captured";
 			}
+			if (framebuffer.audio) {
+				const audioChecks = [];
+				if (entry.expectedAudioSha256) {
+					result.expectedAudioSha256 = entry.expectedAudioSha256;
+					audioChecks.push(framebuffer.audio.pcmSha256 === entry.expectedAudioSha256);
+				}
+				if (entry.expectedAudioSampleRates) {
+					const sampleRates = framebuffer.audio.sampleRateChanges.map((change) =>
+						change.sampleRate
+					);
+					result.expectedAudioSampleRates = entry.expectedAudioSampleRates;
+					result.observedAudioSampleRates = sampleRates;
+					audioChecks.push(
+						JSON.stringify(sampleRates) === JSON.stringify(entry.expectedAudioSampleRates)
+					);
+				}
+				if (entry.referenceAudioSha256) {
+					result.referenceAudioSha256 = entry.referenceAudioSha256;
+					result.audioReferenceAgreement =
+						framebuffer.audio.pcmSha256 === entry.referenceAudioSha256
+							? "match"
+							: "different";
+				} else {
+					result.audioReferenceAgreement = "not-compared";
+				}
+				if (audioChecks.length) {
+					result.audioStatus = audioChecks.every(Boolean) ? "pass" : "mismatch";
+				} else {
+					result.audioStatus = "captured";
+				}
+			} else if (
+				entry.expectedAudioSha256 || entry.expectedAudioSampleRates ||
+				entry.referenceAudioSha256
+			) {
+				throw new Error("Audio capture was requested but no audio report was produced");
+			}
 		} catch (error) {
 			result.error = error && error.message ? error.message : String(error);
 		}
@@ -162,6 +238,8 @@ function runAccuracyMatrix(options) {
 
 	const counts = { pass: 0, mismatch: 0, captured: 0, error: 0 };
 	const referenceAgreement = { match: 0, different: 0, notCompared: 0 };
+	const audioReferenceAgreement = { match: 0, different: 0, notCompared: 0 };
+	const audioAgreement = { pass: 0, mismatch: 0, captured: 0, notCompared: 0 };
 	for (const result of results) {
 		++counts[result.status];
 		if (result.referenceAgreement === "match") {
@@ -170,6 +248,22 @@ function runAccuracyMatrix(options) {
 			++referenceAgreement.different;
 		} else {
 			++referenceAgreement.notCompared;
+		}
+		if (result.audioStatus === "pass") {
+			++audioAgreement.pass;
+		} else if (result.audioStatus === "mismatch") {
+			++audioAgreement.mismatch;
+		} else if (result.audioStatus === "captured") {
+			++audioAgreement.captured;
+		} else {
+			++audioAgreement.notCompared;
+		}
+		if (result.audioReferenceAgreement === "match") {
+			++audioReferenceAgreement.match;
+		} else if (result.audioReferenceAgreement === "different") {
+			++audioReferenceAgreement.different;
+		} else {
+			++audioReferenceAgreement.notCompared;
 		}
 	}
 	return {
@@ -180,7 +274,9 @@ function runAccuracyMatrix(options) {
 		outputDirectory: outputDirectory,
 		counts: counts,
 		referenceAgreement: referenceAgreement,
-		ok: counts.mismatch === 0 && counts.error === 0,
+		audioReferenceAgreement: audioReferenceAgreement,
+		audioAgreement: audioAgreement,
+		ok: counts.mismatch === 0 && counts.error === 0 && audioAgreement.mismatch === 0,
 		tests: results
 	};
 }
@@ -214,7 +310,7 @@ function parseArguments(argv) {
 function printUsage() {
 	process.stdout.write(
 		"Usage: node scripts/accuracy-matrix.js --manifest FILE.json [--output-dir DIR]\n" +
-		"Manifest paths are relative to the manifest file. Test entries accept id, rom, frames, inputs, bios, saveInput, romSha256, expectedFramebufferSha256, referenceFramebufferSha256, and reference.\n"
+		"Manifest paths are relative to the manifest file. Test entries accept id, rom, frames, inputs, bios, saveInput, romSha256, expectedFramebufferSha256, expectedAudioSha256, expectedAudioSampleRates, captureAudio, referenceFramebufferSha256, and reference.\n"
 	);
 }
 

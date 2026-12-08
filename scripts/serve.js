@@ -86,9 +86,30 @@ function createStaticServer(root = PROJECT_ROOT) {
 	});
 }
 
+function listenWithFallback(server, host, requestedPort, fallbackOnConflict, onReady, onError) {
+	let fallbackAttempted = false;
+	server.once("listening", onReady);
+	server.on("error", (error) => {
+		if (
+			fallbackOnConflict &&
+			!fallbackAttempted &&
+			error &&
+			error.code === "EADDRINUSE"
+		) {
+			fallbackAttempted = true;
+			server.listen(0, host);
+			return;
+		}
+		onError(error);
+	});
+	server.listen(requestedPort, host);
+	return server;
+}
+
 if (require.main === module) {
 	const host = process.env.HOST || "127.0.0.1";
-	const requestedPort = process.env.PORT ? Number(process.env.PORT) : 8080;
+	const hasPortOverride = process.env.PORT !== undefined && process.env.PORT !== "";
+	const requestedPort = hasPortOverride ? Number(process.env.PORT) : 8080;
 	if (
 		!Number.isInteger(requestedPort) ||
 		requestedPort < 0 ||
@@ -98,15 +119,21 @@ if (require.main === module) {
 		process.exitCode = 1;
 	} else {
 		const server = createStaticServer();
-		server.listen(requestedPort, host, () => {
-			const address = server.address();
-			console.log(`gbajs2 is available at http://${host}:${address.port}/`);
-		});
-		server.on("error", (error) => {
-			console.error(`Could not start gbajs2: ${error.message}`);
-			process.exitCode = 1;
-		});
+		listenWithFallback(
+			server,
+			host,
+			requestedPort,
+			!hasPortOverride,
+			() => {
+				const address = server.address();
+				console.log(`gbajs2 is available at http://${host}:${address.port}/`);
+			},
+			(error) => {
+				console.error(`Could not start gbajs2: ${error.message}`);
+				process.exitCode = 1;
+			}
+		);
 	}
 }
 
-module.exports = { createStaticServer, resolveRequestPath };
+module.exports = { createStaticServer, listenWithFallback, resolveRequestPath };

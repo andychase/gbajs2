@@ -1,3 +1,126 @@
+class GameBoyAdvanceBattleChipGate {
+	constructor() {
+		this.flavor = "off";
+		this.chipId = 0;
+		this.protocolState = -1;
+		this.data = [0x00fe, 0xfffe];
+	}
+	setFlavor(flavor) {
+		if (["off", "battlechip", "progress", "beast", "beast-us"].indexOf(flavor) < 0) {
+			return false;
+		}
+		if (this.flavor !== flavor) {
+			this.flavor = flavor;
+			this.resetProtocol();
+		}
+		return true;
+	}
+	setChipId(chipId) {
+		if (!Number.isInteger(chipId) || chipId < 0 || chipId > 0xffff) {
+			return false;
+		}
+		this.chipId = chipId;
+		return true;
+	}
+	resetProtocol() {
+		this.protocolState = -1;
+		this.data = [0x00fe, 0xfffe];
+	}
+	gateId() {
+		switch (this.flavor) {
+			case "battlechip":
+				return 0xffc6;
+			case "progress":
+				return 0xffc7;
+			case "beast":
+				return 0xffc4;
+			case "beast-us":
+				return 0xff00;
+			default:
+				return 0xffff;
+		}
+	}
+	transfer(command) {
+		if (this.flavor === "off") {
+			return null;
+		}
+		command &= 0xffff;
+		if (this.protocolState !== 0 && [
+			0xa380, 0xa390, 0xa3a0, 0xa3b0, 0xa3c0, 0xa3d0, 0xa6c0
+		].indexOf(command) >= 0) {
+			this.protocolState = -1;
+		}
+		var response = 0xffff;
+		switch (this.protocolState) {
+			case -1:
+				if (command === 0x8fff) {
+					response = this.gateId();
+				} else {
+					// The gate stays in its sync state until the command is seen,
+					// but still reports its model ID while waiting for sync.
+					this.protocolState = -2;
+					response = this.gateId();
+				}
+				break;
+			case 0:
+				response = this.gateId();
+				break;
+			case 1:
+			case 2:
+				break;
+			case 3:
+				response = this.data[0];
+				this.data[0] = (this.data[0] + 3) & 0x00ff;
+				break;
+			case 4:
+				response = this.data[1];
+				this.data[1] = ((this.data[1] - 3) | 0xfc00) & 0xffff;
+				break;
+			case 5:
+				response = this.chipId;
+				break;
+			case 6:
+			case 7:
+				response = 0;
+				break;
+			case 8:
+				response = this.gateId();
+				this.protocolState = -1;
+				break;
+		}
+		++this.protocolState;
+		return response;
+	}
+	freeze() {
+		return {
+			type: "gba-battle-chip-gate",
+			protocolState: this.protocolState,
+			data: this.data.slice()
+		};
+	}
+	isValidState(state) {
+		return !!(
+			state &&
+			state.type === "gba-battle-chip-gate" &&
+			Number.isInteger(state.protocolState) && state.protocolState >= -1 && state.protocolState <= 8 &&
+			Array.isArray(state.data) && state.data.length === 2 &&
+			state.data.every(function (value) {
+				return Number.isInteger(value) && value >= 0 && value <= 0xffff;
+			})
+		);
+	}
+	defrost(state) {
+		if (!this.isValidState(state)) {
+			return false;
+		}
+		// The attached peripheral model and inserted chip are host settings; a
+		// game-state restore rewinds only the in-flight wire protocol.
+		this.protocolState = state.protocolState;
+		this.data = state.data.slice();
+		return true;
+	}
+}
+
 class GameBoyAdvanceSIO {
 	constructor() {
 		this.SIO_NORMAL_8 = 0;
@@ -6,6 +129,10 @@ class GameBoyAdvanceSIO {
 		this.SIO_UART = 3;
 		this.SIO_GPIO = 8;
 		this.SIO_JOYBUS = 12;
+		this.JOY_RESET = 0xff;
+		this.JOY_POLL = 0x00;
+		this.JOY_TRANS = 0x14;
+		this.JOY_RECV = 0x15;
 
 		this.BAUD = [9600, 38400, 57600, 115200];
 		// Cycles for a multiplayer transfer with only this GBA connected.
@@ -14,6 +141,7 @@ class GameBoyAdvanceSIO {
 		this.NORMAL_TRANSFER_CYCLES_PER_BIT = [64, 8];
 		this.UART_CPU_FREQUENCY = 16777216;
 		this.uartOutputHandler = null;
+		this.battleChipGate = new GameBoyAdvanceBattleChipGate();
 	}
 	clear() {
 		this.mode = this.SIO_GPIO;
@@ -41,7 +169,8 @@ class GameBoyAdvanceSIO {
 			busy: 0,
 			send: 0,
 
-			states: [0xffff, 0xffff, 0xffff, 0xffff]
+			// No player slot contains a received word until a transfer starts.
+			states: [0, 0, 0, 0]
 		};
 		this.uart = {
 			control: 0,
@@ -51,6 +180,7 @@ class GameBoyAdvanceSIO {
 			error: false,
 			ctsReady: false
 		};
+		this.battleChipGate.resetProtocol();
 
 		this.linkLayer = null;
 	}
@@ -301,14 +431,85 @@ class GameBoyAdvanceSIO {
 				break;
 		}
 	}
+	sendJoyBusCommand(command, payload) {
+		if (this.mode != this.SIO_JOYBUS || !this.core || !this.core.io) {
+			return null;
+		}
+		var io = this.core.io;
+		var joyControlIndex = io.JOYCNT >> 1;
+		var joyStatusIndex = io.JOYSTAT >> 1;
+		var joyControl = io.registers[joyControlIndex];
+		switch (command) {
+			case this.JOY_RESET:
+				io.registers[joyControlIndex] = joyControl | 0x0001;
+				this.raiseJoyBusIRQ(joyControl);
+				return Uint8Array.of(
+					0x00,
+					0x04,
+					io.registers[joyStatusIndex] & 0x00ff
+				);
+			case this.JOY_POLL:
+				return Uint8Array.of(
+					0x00,
+					0x04,
+					io.registers[joyStatusIndex] & 0x00ff
+				);
+			case this.JOY_RECV:
+				if (
+					!payload ||
+					payload.length !== 4 ||
+					Array.prototype.some.call(payload, function (value) {
+						return !Number.isInteger(value) || value < 0 || value > 0xff;
+					})
+				) {
+					throw new TypeError("JoyBus receive command needs four bytes");
+				}
+				io.registers[io.JOY_RECV >> 1] = payload[0] | (payload[1] << 8);
+				io.registers[io.JOY_RECV_HI >> 1] = payload[2] | (payload[3] << 8);
+				io.registers[joyControlIndex] = joyControl | 0x0002;
+				io.registers[joyStatusIndex] |= 0x0008;
+				this.raiseJoyBusIRQ(joyControl);
+				return Uint8Array.of(io.registers[joyStatusIndex] & 0x00ff);
+			case this.JOY_TRANS:
+				var transmitLow = io.registers[io.JOY_TRANS >> 1];
+				var transmitHigh = io.registers[io.JOY_TRANS_HI >> 1];
+				var status = io.registers[joyStatusIndex] & 0x00ff;
+				io.registers[joyControlIndex] = joyControl | 0x0004;
+				io.registers[joyStatusIndex] &= ~0x0002;
+				this.raiseJoyBusIRQ(joyControl);
+				return Uint8Array.of(
+					transmitLow & 0xff,
+					transmitLow >>> 8,
+					transmitHigh & 0xff,
+					transmitHigh >>> 8,
+					status
+				);
+			default:
+				return null;
+		}
+	}
+	raiseJoyBusIRQ(joyControl) {
+		if (
+			(joyControl & 0x0040) &&
+			this.core.irq &&
+			typeof this.core.irq.raiseIRQ == "function"
+		) {
+			this.core.irq.raiseIRQ(this.core.irq.IRQ_SIO);
+		}
+	}
 	readSIOCNT() {
+		if (this.mode == this.SIO_GPIO || this.mode == this.SIO_JOYBUS) {
+			var io = this.core.io;
+			var unusedModeControl = io.registers[io.SIOCNT >> 1];
+			return (unusedModeControl & 0x400f) | 0x0f80;
+		}
 		var value = (this.mode << 12) & 0xffff;
 		switch (this.mode) {
 			case this.SIO_NORMAL_8:
 			case this.SIO_NORMAL_32:
 				var io = this.core.io;
 				var control = io.registers[io.SIOCNT >> 1];
-				value |= control & 0x400b;
+				value |= 0x0f00 | (control & 0x400b);
 				// SI samples the other unit's SO line. An unconnected line is
 				// pulled high; a linked external-clock peer pulls SO low while
 				// waiting for the master's transfer start.
@@ -324,6 +525,7 @@ class GameBoyAdvanceSIO {
 				}
 				break;
 			case this.SIO_MULTI:
+				value |= 0x0f00;
 				value |= this.multiplayer.baud;
 				value |= this.multiplayer.si;
 				value |= !!this.sd << 3;
@@ -372,9 +574,15 @@ class GameBoyAdvanceSIO {
 			return (value & 0xfff0) | pins;
 		}
 		if (this.mode == this.SIO_MULTI) {
-			// The multiplayer clock pin is high while idle and low during a
-			// transfer. Several games poll RCNT directly while waiting on SIO.
-			value = (value & ~0x0001) | (this.multiplayer.busy ? 0 : 1);
+			// Serial input pins are pulled high while idle. SC falls during a
+			// multiplayer transfer.
+			value = (value & 0xfff0) | (this.multiplayer.busy ? 0x000e : 0x000f);
+		} else if (
+			this.mode == this.SIO_NORMAL_8 ||
+			this.mode == this.SIO_NORMAL_32
+		) {
+			// An unconnected normal-mode peer leaves SC and SI pulled high.
+			value = (value & 0xfff0) | 0x0005;
 		} else if (this.mode == this.SIO_UART) {
 			var receiveReady =
 				!!(this.uart.control & 0x0800) &&
@@ -382,9 +590,11 @@ class GameBoyAdvanceSIO {
 					(this.uart.control & 0x0100 ? 4 : 1);
 			// UART SC is the incoming CTS line (low means ready); SD is the
 			// outgoing receive-ready line (low means this GBA can accept data).
-			value = (value & ~0x0003) |
+			value = (value & 0xfff0) | 0x000c |
 				(this.uart.ctsReady ? 0 : 1) |
 				(receiveReady ? 0 : 2);
+		} else if (this.mode == this.SIO_JOYBUS) {
+			value = (value & 0xfff0) | 0x000c;
 		}
 		return value;
 	}
@@ -468,8 +678,9 @@ class GameBoyAdvanceSIO {
 		if (this.mode != this.SIO_MULTI || !this.multiplayer.busy) {
 			return;
 		}
+		var linkedResult;
 		if (this.linkLayer && typeof this.linkLayer.finishMultiplayerTransfer == "function") {
-			var linkedResult = this.linkLayer.finishMultiplayerTransfer();
+			linkedResult = this.linkLayer.finishMultiplayerTransfer();
 			if (linkedResult === null) {
 				// A connected peer can be a few browser tasks behind the local
 				// frame. Keep the transfer busy until its packet or timeout arrives.
@@ -477,6 +688,24 @@ class GameBoyAdvanceSIO {
 			}
 			if (linkedResult) {
 				this.completeMultiplayerTransfer(linkedResult);
+				return;
+			}
+		}
+		if (linkedResult === undefined) {
+			var gateResponse = this.battleChipGate.transfer(
+				this.multiplayer.send
+			);
+			if (gateResponse !== null) {
+				this.completeMultiplayerTransfer({
+					states: [
+						this.multiplayer.send & 0xffff,
+						gateResponse,
+						0xffff,
+						0xffff
+					],
+					playerId: 0,
+					error: false
+				});
 				return;
 			}
 		}
@@ -511,6 +740,12 @@ class GameBoyAdvanceSIO {
 				this.sd = true;
 			}
 		}
+	}
+	setBattleChipGate(flavor) {
+		return this.battleChipGate.setFlavor(flavor);
+	}
+	setBattleChipId(chipId) {
+		return this.battleChipGate.setChipId(chipId);
 	}
 	completeNormalTransfer(value) {
 		if (
@@ -632,7 +867,8 @@ class GameBoyAdvanceSIO {
 					: null,
 				error: this.uart.error,
 				ctsReady: this.uart.ctsReady
-			}
+			},
+			battleChipGate: this.battleChipGate.freeze()
 		};
 	}
 	defrost(frost) {
@@ -698,6 +934,13 @@ class GameBoyAdvanceSIO {
 		restoredUART.error = !!restoredUART.error;
 		restoredUART.ctsReady = !!restoredUART.ctsReady;
 		this.uart = restoredUART;
+		if (frost.battleChipGate) {
+			if (!this.battleChipGate.defrost(frost.battleChipGate)) {
+				throw new TypeError("Invalid BattleChip Gate state");
+			}
+		} else {
+			this.battleChipGate.resetProtocol();
+		}
 		if (this.linkLayer && typeof this.linkLayer.onStateRestore == "function") {
 			this.linkLayer.onStateRestore();
 		}
@@ -716,16 +959,12 @@ class GameBoyAdvanceSIO {
 				break;
 			case this.SIO_MULTI:
 				return this.multiplayer.states[slot];
-			case this.SIO_UART:
-				this.core.STUB("UART unsupported");
-				break;
-			default:
-				this.core.WARN(
-					"Reading from transfer register in unsupported mode"
-				);
-				break;
 		}
-		return 0;
+		// SIOMULTI0-3 are only active in multiplayer mode. Other serial modes
+		// leave these unused registers as ordinary readable I/O backing values.
+		return this.core.io.registers[
+			(this.core.io.SIOMULTI0 >> 1) + slot
+		];
 	}
 	readData8() {
 		if (this.mode == this.SIO_UART) {

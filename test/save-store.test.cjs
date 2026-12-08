@@ -87,6 +87,79 @@ test("battery save store writes only the provided byte range", () => {
 	assert.deepEqual(Array.from(store.read("GAME")), [0x01, 0x02]);
 });
 
+test("battery save backups export and restore legacy and ROM-specific saves", () => {
+	const source = new context.GameBoyAdvanceSaveStore(makeStorage(), "com.endrift.gbajs");
+	const identity = "gbajs2-v1:TEST:4:" + "a".repeat(64);
+	source.write("OLD1", Uint8Array.of(1, 2, 3));
+	source.write("TEST", Uint8Array.of(4, 5, 6), identity);
+
+	const backup = source.exportBackup();
+	const parsed = JSON.parse(backup);
+	assert.equal(parsed.format, "gbajs2-battery-save-backup");
+	assert.equal(parsed.version, 1);
+	assert.equal(parsed.saves.length, 2);
+
+	const restored = new context.GameBoyAdvanceSaveStore(makeStorage(), "com.endrift.gbajs");
+	const restoredResult = restored.restoreBackup(backup);
+	assert.equal(restoredResult.restored, 2);
+	assert.equal(restoredResult.unchanged, 0);
+	assert.equal(restoredResult.skipped, 0);
+	assert.deepEqual(Array.from(restored.read("OLD1")), [1, 2, 3]);
+	assert.deepEqual(Array.from(restored.read("TEST", identity)), [4, 5, 6]);
+});
+
+test("battery save backup restore merges missing saves and preserves existing data", () => {
+	const source = new context.GameBoyAdvanceSaveStore(makeStorage(), "com.endrift.gbajs");
+	const identity = "gbajs2-v1:TEST:4:" + "b".repeat(64);
+	source.write("SAME", Uint8Array.of(1, 2));
+	source.write("DIFF", Uint8Array.of(3, 4));
+	source.write("TEST", Uint8Array.of(5, 6), identity);
+	const backup = source.exportBackup();
+
+	const target = new context.GameBoyAdvanceSaveStore(makeStorage(), "com.endrift.gbajs");
+	target.write("SAME", Uint8Array.of(1, 2));
+	target.write("DIFF", Uint8Array.of(9, 9));
+	const result = target.restoreBackup(backup);
+
+	assert.equal(result.restored, 1);
+	assert.equal(result.unchanged, 1);
+	assert.equal(result.skipped, 1);
+	assert.deepEqual(Array.from(target.read("SAME")), [1, 2]);
+	assert.deepEqual(Array.from(target.read("DIFF")), [9, 9]);
+	assert.deepEqual(Array.from(target.read("TEST", identity)), [5, 6]);
+});
+
+test("battery save backups validate all checksums before modifying storage", () => {
+	const source = new context.GameBoyAdvanceSaveStore(makeStorage(), "com.endrift.gbajs");
+	source.write("FIRST", Uint8Array.of(1, 2));
+	source.write("SECOND", Uint8Array.of(3, 4));
+	const backup = JSON.parse(source.exportBackup());
+	backup.saves[1].crc32 ^= 1;
+	const target = new context.GameBoyAdvanceSaveStore(makeStorage(), "com.endrift.gbajs");
+
+	assert.throws(() => target.restoreBackup(backup), /checksum/);
+	assert.equal(target.list().length, 0);
+});
+
+test("battery save backup restore rolls back a failed storage batch", () => {
+	const source = new context.GameBoyAdvanceSaveStore(makeStorage(), "com.endrift.gbajs");
+	source.write("FIRST", Uint8Array.of(1, 2));
+	source.write("SECOND", Uint8Array.of(3, 4));
+	const storage = makeStorage();
+	const originalSetItem = storage.setItem.bind(storage);
+	let writes = 0;
+	storage.setItem = (key, value) => {
+		if (++writes === 2) {
+			throw new Error("storage quota reached");
+		}
+		originalSetItem(key, value);
+	};
+	const target = new context.GameBoyAdvanceSaveStore(storage, "com.endrift.gbajs");
+
+	assert.throws(() => target.restoreBackup(source.exportBackup()), /quota/);
+	assert.equal(target.list().length, 0, "the first write is removed after the second fails");
+});
+
 test("battery save store rejects malformed data and oversized game codes", () => {
 	const store = new context.GameBoyAdvanceSaveStore(
 		makeStorage({ "com.endrift.gbajs.BAD": "broken" }),
@@ -95,6 +168,30 @@ test("battery save store rejects malformed data and oversized game codes", () =>
 	assert.throws(() => store.read("BAD"), /damaged/);
 	assert.throws(() => store.read("A".repeat(33)), /Invalid game save code/);
 	assert.throws(() => store.remove("A".repeat(33)), /Invalid game save code/);
+});
+
+test("read errors identify the exact or legacy save without changing stored bytes", () => {
+	const identity = "gbajs2-v1:TEST:4:" + "a".repeat(64);
+	const exactKey = "com.endrift.gbajs.@rom@" + identity;
+	const storage = makeStorage({
+		[exactKey]: "broken",
+		"com.endrift.gbajs.OLD1": "also-broken"
+	});
+	const store = new context.GameBoyAdvanceSaveStore(storage, "com.endrift.gbajs");
+	assert.throws(
+		() => store.readForRom("TEST", identity),
+		(error) => error.saveCode === "TEST" &&
+			error.saveIdentity === identity &&
+			error.saveLegacy === false
+	);
+	assert.throws(
+		() => store.readForRom("OLD1", "gbajs2-v1:OLD1:4:" + "b".repeat(64)),
+		(error) => error.saveCode === "OLD1" &&
+			error.saveIdentity === null &&
+			error.saveLegacy === true
+	);
+	assert.equal(storage.getItem(exactKey), "broken");
+	assert.equal(storage.getItem("com.endrift.gbajs.OLD1"), "also-broken");
 });
 
 test("battery save store preserves saves for ROMs with no product code", () => {
@@ -135,6 +232,46 @@ test("battery saves are isolated by full ROM identity when product codes match",
 	store.removeForRom("TEST", revisionA);
 	assert.equal(store.readForRom("TEST", revisionA), null);
 	assert.deepEqual(Array.from(store.readForRom("TEST", revisionB).data), [0x21, 0x22]);
+});
+
+test("stale tabs cannot replace a newer ROM battery save", () => {
+	const storage = makeStorage();
+	const firstTab = new context.GameBoyAdvanceSaveStore(storage, "com.endrift.gbajs");
+	const secondTab = new context.GameBoyAdvanceSaveStore(storage, "com.endrift.gbajs");
+	const identity = "gbajs2-v1:TEST:4:" + "e".repeat(64);
+	const initial = Uint8Array.of(1, 2, 3);
+	const staleTabSnapshot = Uint8Array.from(initial);
+	const firstTabSnapshot = Uint8Array.from(initial);
+
+	firstTab.writeForRom("TEST", identity, initial);
+	firstTab.writeForRom("TEST", identity, Uint8Array.of(4, 5, 6), firstTabSnapshot);
+	assert.throws(
+		() => secondTab.writeForRom("TEST", identity, Uint8Array.of(7, 8, 9), staleTabSnapshot),
+		(error) => error.code === "GBA_SAVE_CONFLICT"
+	);
+	assert.deepEqual(Array.from(secondTab.read("TEST", identity)), [4, 5, 6]);
+
+	secondTab.writeForRom(
+		"TEST",
+		identity,
+		Uint8Array.of(7, 8, 9),
+		Uint8Array.of(4, 5, 6)
+	);
+	assert.deepEqual(Array.from(firstTab.read("TEST", identity)), [7, 8, 9]);
+});
+
+test("a tab that observed no save cannot overwrite a save created by another tab", () => {
+	const storage = makeStorage();
+	const firstTab = new context.GameBoyAdvanceSaveStore(storage, "com.endrift.gbajs");
+	const secondTab = new context.GameBoyAdvanceSaveStore(storage, "com.endrift.gbajs");
+	const identity = "gbajs2-v1:TEST:4:" + "f".repeat(64);
+
+	firstTab.writeForRom("TEST", identity, Uint8Array.of(1), null);
+	assert.throws(
+		() => secondTab.writeForRom("TEST", identity, Uint8Array.of(2), null),
+		(error) => error.code === "GBA_SAVE_CONFLICT"
+	);
+	assert.deepEqual(Array.from(secondTab.read("TEST", identity)), [1]);
 });
 
 test("legacy code-only saves migrate to the first matching ROM and remain as a backup", () => {

@@ -250,6 +250,46 @@ test("state storage reports when IndexedDB is unavailable", async () => {
 	);
 });
 
+test("a late IndexedDB open closes its connection after a blocked upgrade", async () => {
+	const { StateStore } = makeHarness();
+	let request;
+	let closed = 0;
+	const store = new StateStore({
+		open() {
+			request = {};
+			return request;
+		}
+	});
+	const opening = store.open();
+	request.onblocked();
+	await assert.rejects(opening, /blocked by another tab/);
+
+	request.result = { close() { ++closed; } };
+	request.onsuccess();
+	assert.equal(closed, 1);
+});
+
+test("IndexedDB connections close and reopen when another tab requests an upgrade", async () => {
+	const { StateStore } = makeHarness();
+	let request;
+	let closed = 0;
+	const store = new StateStore({
+		open() {
+			request = {};
+			return request;
+		}
+	});
+	const database = { close() { ++closed; } };
+	const opening = store.open();
+	request.result = database;
+	request.onsuccess();
+	assert.equal(await opening, database);
+
+	database.onversionchange();
+	assert.equal(closed, 1);
+	assert.equal(store.databasePromise, null);
+});
+
 test("ROM identities include the full ROM content and cache repeated checks", async () => {
 	const { StateSlots } = makeHarness();
 	const first = cart("ABCD", [1, 2, 3, 4]);
@@ -357,6 +397,44 @@ test("state slots separate ROM revisions with identical game codes", async () =>
 	assert.equal(otherRevision.running, true);
 });
 
+test("a failed battery save flush prevents a state slot from replacing live progress", async () => {
+	const { StateSlots, StateStore } = makeHarness();
+	const store = new StateStore();
+	const serializer = makeSerializer();
+	const gba = makeGba(cart());
+	const slots = new StateSlots(gba, serializer, store);
+	await slots.save(1);
+	gba.counter = 99;
+	const pause = gba.pause.bind(gba);
+	let pauseCalls = 0;
+	gba.pause = function () {
+		++pauseCalls;
+		pause();
+		return false;
+	};
+
+	await assert.rejects(slots.load(1), /battery save could not be written/);
+	assert.equal(pauseCalls, 1);
+	assert.equal(gba.counter, 99);
+	assert.equal(gba.defrostCount, 0);
+	assert.equal(gba.running, true, "the game resumes with its unsaved live progress");
+});
+
+test("oversized state imports fail before pausing the current game", async () => {
+	const { StateSlots, StateStore } = makeHarness(null);
+	const serializer = makeSerializer();
+	serializer.MAX_STATE_FILE_BYTES = 16 * 1024 * 1024;
+	const gba = makeGba(cart());
+	const slots = new StateSlots(gba, serializer, new StateStore());
+
+	await assert.rejects(
+		slots.import({ size: serializer.MAX_STATE_FILE_BYTES + 1 }, 1),
+		/16 MiB safety limit/
+	);
+	assert.equal(gba.pauseCount, 0);
+	assert.equal(gba.running, true);
+});
+
 test("imported state files validate the game and can restore without browser storage", async () => {
 	const { StateSlots, StateStore } = makeHarness(null);
 	const serializer = makeSerializer();
@@ -378,6 +456,32 @@ test("imported state files validate the game and can restore without browser sto
 	const otherSlots = new StateSlots(otherGba, serializer, new StateStore());
 	await assert.rejects(otherSlots.import(file, 1), /different game/);
 	assert.equal(otherGba.defrostCount, 0);
+});
+
+test("a failed battery save flush prevents a state file from replacing live progress", async () => {
+	const { StateSlots, StateStore } = makeHarness(null);
+	const serializer = makeSerializer();
+	const sourceSlots = new StateSlots(
+		makeGba(cart()),
+		serializer,
+		new StateStore()
+	);
+	const file = await sourceSlots.exportCurrent(2);
+	const gba = makeGba(cart());
+	const slots = new StateSlots(gba, serializer, new StateStore());
+	const pause = gba.pause.bind(gba);
+	let pauseCalls = 0;
+	gba.pause = function () {
+		++pauseCalls;
+		pause();
+		return false;
+	};
+
+	await assert.rejects(slots.import(file, 7), /battery save could not be written/);
+	assert.equal(pauseCalls, 1);
+	assert.equal(gba.counter, 42);
+	assert.equal(gba.defrostCount, 0);
+	assert.equal(gba.running, true, "the game resumes with its unsaved live progress");
 });
 
 test("legacy array normalization preserves imported __proto__ as a data field", async () => {
