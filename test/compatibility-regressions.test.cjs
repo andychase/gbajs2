@@ -10731,6 +10731,50 @@ test("each identified gamepad keeps an independent dead zone across reloads", ()
 	}
 });
 
+test("resetting one gamepad profile preserves keyboard and other controller settings", () => {
+	const previousWindow = context.window;
+	const values = {};
+	context.window = {
+		localStorage: {
+			getItem(key) { return values[key] || null; },
+			setItem(key, value) { values[key] = value; }
+		}
+	};
+
+	try {
+		const keypad = new Keypad();
+		const firstPad = { id: "first-pad", index: 0, connected: true, mapping: "standard" };
+		const secondPad = { id: "second-pad", index: 1, connected: true, mapping: "standard" };
+		keypad.gamepads = [firstPad, secondPad];
+		const originalKeyboardA = keypad.getKeycode("A");
+
+		keypad.selectGamepadProfile("id:first-pad");
+		keypad.remapGamepadBinding("A", { type: "button", index: 3 }, firstPad);
+		keypad.setGamepadAxisThreshold(0.15);
+		keypad.selectGamepadProfile("id:second-pad");
+		keypad.remapGamepadBinding("B", { type: "button", index: 6 }, secondPad);
+		keypad.setGamepadAxisThreshold(0.4);
+
+		assert.equal(keypad.resetGamepadProfile("id:first-pad"), true);
+		assert.equal(keypad.gamepadProfiles["id:first-pad"], undefined);
+		assert.equal(keypad.getGamepadMappingForProfile("id:first-pad", "A").index, keypad.GAMEPAD_A);
+		assert.equal(keypad.getGamepadAxisThresholdForProfile("id:first-pad"), 0.25);
+		assert.equal(keypad.gamepadProfiles["id:second-pad"].B.index, 6);
+		assert.equal(keypad.getGamepadAxisThresholdForProfile("id:second-pad"), 0.4);
+		assert.equal(keypad.getKeycode("A"), originalKeyboardA);
+
+		const stored = JSON.parse(values[keypad.mappingStorageKey]);
+		assert.equal(stored.gamepadProfiles["id:first-pad"], undefined);
+		assert.equal(stored.gamepadProfiles["id:second-pad"].B.index, 6);
+	} finally {
+		if (previousWindow === undefined) {
+			delete context.window;
+		} else {
+			context.window = previousWindow;
+		}
+	}
+});
+
 test("portable gamepad profiles transfer mappings and dead zone without device identifiers", () => {
 	const source = new Keypad();
 	const sourcePad = {

@@ -207,8 +207,9 @@ npm test
 
 The headless runner executes a local ROM with the software renderer and writes
 the final 240×160 frame as raw BGR555 little-endian pixels. It uses emibios by
-default; `--bios` can select another 16 KiB BIOS. ROM files stay outside the
-repository:
+default; `--bios` can select a user-provided 16 KiB BIOS. Use `--direct-boot`
+only for synthetic test ROMs that should skip BIOS startup. ROM files stay
+outside the repository:
 
 ```sh
 node scripts/headless-runner.js --rom /path/to/test.gba --frames 180 --output /tmp/frame.bgr555

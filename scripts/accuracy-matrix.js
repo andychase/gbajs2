@@ -310,7 +310,7 @@ function parseArguments(argv) {
 function printUsage() {
 	process.stdout.write(
 		"Usage: node scripts/accuracy-matrix.js --manifest FILE.json [--output-dir DIR]\n" +
-		"Manifest paths are relative to the manifest file. Test entries accept id, rom, frames, inputs, bios, saveInput, romSha256, expectedFramebufferSha256, expectedAudioSha256, expectedAudioSampleRates, captureAudio, referenceFramebufferSha256, and reference.\n"
+		"Manifest paths are relative to the manifest file. Test entries accept id, rom, frames, inputs, bios, saveInput, directBoot, romSha256, expectedFramebufferSha256, expectedAudioSha256, expectedAudioSampleRates, captureAudio, referenceFramebufferSha256, and reference.\n"
 	);
 }
 

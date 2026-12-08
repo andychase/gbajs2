@@ -22,12 +22,15 @@ optional save output captures the battery data produced during the run,
 including the mGBA RTC footer for RTC-enabled cartridges.
 The browser player and headless runner default to emibios 0.2.2; its binary and
 license details are in [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md).
-Pass `--bios` only when you want to use a different 16 KiB BIOS:
+Pass `--bios` only when you want to use a different 16 KiB BIOS. Synthetic test
+cartridges without a valid GBA startup header can use `--direct-boot` to skip
+the BIOS startup sequence:
 
 ```sh
 node scripts/headless-runner.js \
   --rom /path/to/test.gba \
   --frames 180 \
+  --direct-boot \
   --output /tmp/gbajs2-frame.bgr555
 ```
 
@@ -128,8 +131,9 @@ Run `npm run accuracy -- --manifest /path/to/manifest.json`. The runner writes
 as passes. The report includes per-test reference agreement and aggregate
 match/difference counts. A canonical pass-hash mismatch or runtime error makes
 the command exit nonzero. Manifest entries can also provide `inputs` using the
-headless runner's frame and button schedule, plus optional `bios` and
-`saveInput` paths. Audio can be captured with `captureAudio: true`, or checked
+headless runner's frame and button schedule, plus optional `bios`, `saveInput`,
+and `directBoot` settings. Use `directBoot: true` only for synthetic test
+cartridges that have no BIOS-valid startup header. Audio can be captured with `captureAudio: true`, or checked
 against a golden hash with `expectedAudioSha256`. The runner writes stereo,
 signed 16-bit little-endian PCM to `<id>.s16le` and reports its SHA-256, sample
 count, and SOUNDBIAS sample-rate changes. PCM is taken from the emulator's

@@ -227,6 +227,7 @@ test("portable gamepad profile import validates and confirms before applying", a
 	const context = {
 		gba: { keypad },
 		document: { getElementById(id) { return id === "gamepad-profile-status" ? status : null; } },
+		setGamepadProfileStatus(message) { status.textContent = message; },
 		window: {
 			gbajs2Confirm(message, title) {
 				events.push("confirm:" + title);
@@ -282,6 +283,75 @@ test("portable gamepad profile import refuses to target a changed controller", a
 	}), false);
 	assert.deepEqual(events, ["decode"]);
 	assert.match(status.textContent, /所选手柄已变化/);
+});
+
+test("resetting a gamepad profile confirms and changes only the selected controller", async () => {
+	const html = fs.readFileSync(path.join(root, "index.html"), "utf8");
+	assert.match(html, /id="reset-gamepad-profile"[^>]*onclick="resetSelectedGamepadProfile\(\)"[^>]*>恢复所选手柄默认/);
+	const start = html.indexOf("function resetSelectedGamepadProfile()");
+	const end = html.indexOf("function restoreDefaultMappings()", start);
+	assert.ok(end > start, "the selected-controller reset handler should be bounded");
+	const events = [];
+	const keypad = {
+		selectedGamepadProfileId: "id:target-pad",
+		getGamepadByProfileId(id) { return id === "id:target-pad"; },
+		resetGamepadProfile(id) { events.push("reset:" + id); return true; }
+	};
+	const status = { textContent: "" };
+	const context = {
+		gba: { keypad },
+		document: { getElementById(id) { return id === "gamepad-profile-status" ? status : null; } },
+		setGamepadProfileStatus(message) { status.textContent = message; },
+		window: {
+			gbajs2Confirm(message, title) {
+				events.push("confirm:" + title);
+				assert.match(message, /键盘和其他手柄配置不变/);
+				return Promise.resolve(true);
+			}
+		},
+		setTimeout
+	};
+	vm.runInNewContext(html.slice(start, end), context);
+
+	assert.equal(await context.resetSelectedGamepadProfile(), true);
+	assert.deepEqual(events, ["confirm:恢复所选手柄", "reset:id:target-pad"]);
+	assert.match(status.textContent, /已恢复所选手柄默认状态/);
+});
+
+test("gamepad profile reset cancellation or a changed selection leaves mappings untouched", async () => {
+	const html = fs.readFileSync(path.join(root, "index.html"), "utf8");
+	const start = html.indexOf("function resetSelectedGamepadProfile()");
+	const end = html.indexOf("function restoreDefaultMappings()", start);
+	assert.ok(end > start, "the selected-controller reset handler should be bounded");
+	for (const scenario of ["cancel", "changed"]) {
+		const events = [];
+		const keypad = {
+			selectedGamepadProfileId: "id:target-pad",
+			getGamepadByProfileId(id) { return id === "id:target-pad"; },
+			resetGamepadProfile(id) { events.push("reset:" + id); return true; }
+		};
+		const status = { textContent: "" };
+		const context = {
+			gba: { keypad },
+			document: { getElementById(id) { return id === "gamepad-profile-status" ? status : null; } },
+			setGamepadProfileStatus(message) { status.textContent = message; },
+			window: {
+				gbajs2Confirm() {
+					if (scenario === "changed") {
+						keypad.selectedGamepadProfileId = "id:other-pad";
+						return Promise.resolve(true);
+					}
+					return Promise.resolve(false);
+				}
+			},
+			setTimeout
+		};
+		vm.runInNewContext(html.slice(start, end), context);
+
+		assert.equal(await context.resetSelectedGamepadProfile(), false);
+		assert.deepEqual(events, []);
+		assert.match(status.textContent, scenario === "cancel" ? /已取消恢复/ : /所选手柄已变化/);
+	}
 });
 
 test("input remapping stays available inside a collapsed settings disclosure", () => {

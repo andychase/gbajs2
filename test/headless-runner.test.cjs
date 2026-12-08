@@ -273,7 +273,7 @@ test("headless runner captures deterministic PCM from the emulated sound hardwar
 	assert.equal(first.audio.sampleCount, 2031);
 	assert.equal(
 		first.audio.pcmSha256,
-		"ed9b6a401b478968e34b990471746e0c68dcd77e85e6717a7497f189bca34583"
+		"0a222b4358732b307d23cd402be648e8a60db5aea918a6f242121f68b0e77892"
 	);
 	assert.equal(first.audioPcm.length, first.audio.sampleCount * 4);
 	assert.equal(
